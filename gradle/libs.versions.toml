@@ -1,6 +1,6 @@
 [versions]
 agp = "8.13.2"
-kotlin = "2.3.10"
+kotlin = "2.0.21"
 composeBom = "2026.01.01"
 coreKtx = "1.15.0"
 appcompat = "1.7.0"
@@ -24,7 +24,7 @@ workRuntime = "2.9.1"
 navigation = "2.8.5"
 kotlinxSerialization = "1.8.0"
 room = "2.8.4"
-ksp = "2.3.10-1.0.29"
+ksp = "2.0.21-1.0.28"
 # 真正内置的 SSH 服务端（跑在 App host 进程，纯 Java，不依赖 proot / Ubuntu 环境）。
 # 选 2.13.x：纯 Java 8，minSdk 26 可直接跑；比捆绑 dropbear 原生二进制在 Android 非 root
 # 上的 getpwnam / 登录 shell 认证脆弱性更稳，且天然满足「没有连接环境也能连」。
