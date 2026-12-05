@@ -33,6 +33,11 @@
         android:name="ai.aci.permission.RECEIVE_TERMINAL_BROADCAST"
         android:label="Receive Terminal Broadcast Results"
         android:protectionLevel="normal" />
+    <!-- 外部应用把一句话交给 ZorvAI 助手 -->
+    <permission
+        android:name="ai.aci.permission.SEND_ASSISTANT_DIRECTIVE"
+        android:label="Send Directive To ZorvAI Assistant"
+        android:protectionLevel="normal" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -44,7 +49,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
-    <!-- Android 14+ 特殊用途前台服务（BotHub 也有此权限，覆盖桌面宠物/悬浮窗等场景） -->
+    <!-- Android 14+ 特殊用途前台服务（覆盖桌面宠物/悬浮窗等场景） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- 屏幕录制（MediaProjection）前台服务类型（Android 14+ 必须为录屏前台服务显式声明，否则 startForeground 抛异常）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
@@ -191,13 +196,11 @@
     <uses-permission android:name="android.permission.NFC" />
     <!-- 特殊应用权限：勿扰/通知策略访问（对应「设备和应用通知」项，允许读取/设置 DND 状态） -->
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
-    <!-- OPPO 流体云/幻想窗特殊权限 -->
-    <uses-permission android:name="com.oplus.permission.safe.FANTASYWINDOW" />
-
+    
     <!-- 包可见性：Android 11+ 默认隐藏大部分已装应用，必须显式声明才能查询/反查包名、启动应用。
          否则 getInstalledApplications / getPackageInfo 只能看到自身，导致「查看软件包名」「启动应用」失效。 -->
     <queries>
-        <!-- 暴露所有带桌面入口（LAUNCHER）的应用，覆盖「查包名 / 打开应用」场景 -->
+                <!-- 暴露所有带桌面入口（LAUNCHER）的应用，覆盖「查包名 / 打开应用」场景 -->
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -233,9 +236,8 @@
         android:networkSecurityConfig="@xml/network_security_config">
 
         <!-- ==================== GenUI Agent（内置完整项目） ====================
-             来源：https://github.com/Quor-a/GenUI-Agent（去品牌化后内置为 com.ai.assistance.quro.genui.aiapp / .sdk）。
-             - 不使用上游的 LAUNCHER 入口（避免抢占 ZorvAI 桌面图标），由 App 内导航显式拉起。
-             - 不注册上游的自定义 Application（ZorvAI 已有 QuroApplication；appCtx 由本 Activity 自行初始化）。 -->
+             - 不提供 LAUNCHER 入口（避免抢占 ZorvAI 桌面图标），由 App 内导航显式拉起。
+             - 不注册自定义 Application（ZorvAI 已有 QuroApplication；appCtx 由本 Activity 自行初始化）。 -->
         <activity
             android:name="com.ai.assistance.quro.genui.aiapp.GenUiAgentActivity"
             android:exported="false"
@@ -247,18 +249,18 @@
             android:exported="false"
             android:theme="@style/Theme.Quro" />
 
-        <!-- LSPosed / Xposed 模块声明：本应用同时作为可选模块。LSPosed 据此识别并在「模块」列表呈现，
-             经 assets/xposed_init 加载 QuroXposedModule 入口。xposedminversion=82 对应 LSPosed（API 82+）。
-             不定义任何 ai.aci.permission.*（定义权属控制端）。 -->
+        <!-- LSPosed 现代模块声明（API 102）。真正的入口与作用域由
+             META-INF/xposed/{module.prop,java_init.list,scope.list} 声明；
+             下面三项只供旧版管理器识别，xposedminversion 同步抬到 102 避免旧框架误加载。 -->
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
         <meta-data
             android:name="xposedminversion"
-            android:value="82" />
+            android:value="102" />
         <meta-data
             android:name="xposeddescription"
-            android:value="Zorv AI 可选 LSPosed 模块：作用域标记 + 可选跨应用注入/系统重定向桥（opt-in，配置驱动）" />
+            android:value="Zorv AI 系统增强模块：系统助手接管、Gemini 与一圈即搜、无障碍保护（需 LSPosed API 102）" />
 
         <!-- Health Connect：声明本应用支持读写的数据类型（Android 14+ 系统内置；旧版需集成 health-connect-client 库）。
              与 res/values/health_permissions.xml 对应，系统据此在授权页展示可授权项。 -->
@@ -276,6 +278,24 @@
             android:name=".permissions.WorkoutAlarmReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <!-- 桌面模式宿主（可选 Launcher）。
+             引入 libtaskbar 后，桌面模式生效的硬前提是「宿主是默认 launcher」，
+             所以这里声明 HOME / DEFAULT —— **只有用户自己把它设为默认桌面时才接管**，
+             不影响未设置的用户。详见 QuroDesktopActivity 的注释。 -->
+        <activity
+            android:name=".activity.QuroDesktopActivity"
+            android:exported="true"
+            android:label="ZorvAI 桌面"
+            android:theme="@style/Theme.Quro"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
 
         <activity
             android:name=".activity.QuroMainActivity"
@@ -378,10 +398,81 @@
             android:showOnLockScreen="true"
             android:turnScreenOn="true" />
 
+        
+        <!-- 选中文本 → 交给 ZorvAI。
+             🔴 必须是 Activity：系统的文本选择浮动菜单只枚举 Activity，Receiver 不会出现在那里。 -->
+        <activity
+            android:name=".activity.AssistantTextProcessActivity"
+            android:exported="true"
+            android:label="发给 ZorvAI"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- 系统分享面板入口。
+                 🔴 必须是 Activity：分享面板与文本选择菜单都只枚举 Activity，
+                    Receiver 两边都不会出现。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+
+        
+        
+        <!-- 耳机按键唤醒。
+             🔴 MEDIA_BUTTON 是 Android 8.0 隐式广播限制的**例外**，静态注册仍能收到；
+             但系统会优先把按键给活跃的 MediaSession（正在放音乐的 App），所以真实命中率取决于场景。
+             priority 抬高以尽量先于普通应用拿到事件。 -->
+        <receiver
+            android:name=".receiver.AssistantMediaButtonReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter android:priority="100">
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".service.QuroVoiceBallService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- 桌面宠物前台服务：独立于语音球的常驻 AI 伙伴悬浮窗，形象取 PetPrefs、
+             状态实时取 QuroPetStateBus（对话生成/工具调用投影）。需要 SYSTEM_ALERT_WINDOW（已声明）。 -->
+        <service
+            android:name=".service.QuroDesktopPetService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="桌面宠物悬浮窗：常驻桌面的 AI 伙伴，实时反映对话生成状态" />
+        </service>
 
         <!-- 视频通话前台服务：摄像头 + 麦克风，叠加视觉/视频识别层（参考语音球实现） -->
         <service
@@ -414,6 +505,47 @@
 
         <!-- 终端默认会话保活服务：前台常驻，每 15s 保活默认终端会话（installIfMissing=false）。
              进程内 fork 的 shell 子进程属于本服务进程，前台服务存活 → 子进程存活 → 息屏/切 App 不被杀。 -->
+        <!-- 后台虚拟屏的**系统级悬浮窗**（跨 App 漂浮 + 可收成球 + 自由缩放 + 直接操控）。
+             对照 Extendroid 的 PopupWindow / OverlayMenu；需要 SYSTEM_ALERT_WINDOW（已声明），
+             实际还要用户授予「显示在其他应用上层」。 -->
+        <service
+            android:name=".service.QuroBgScreenOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="后台虚拟屏悬浮窗：把 AI 操作的虚拟屏浮在屏幕上，支持直接点按与自由缩放" />
+        </service>
+
+        <!--
+          无线调试配对前台服务：配对码直接在通知栏输入（RemoteInput 内联输入框）。
+          做成前台服务的原因：系统的「使用配对码配对设备」弹窗一关就失效，
+          用户必须在弹窗还开着的时候把码输进去 —— 不能要求他切回 App 再找输入框。
+        -->
+        <service
+            android:name=".service.QuroAdbPairingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="无线调试配对：后台搜索 _adb-tls-pairing 服务并在通知栏直接接收配对码" />
+        </service>
+
+        <!--
+          通知侦听服务（AI 理解通知上下文 / 清除通知）。
+          修复：此前该服务在 manifest 完全未注册，系统永远无法拉起，NotificationCache 恒为空。
+          需用户授权「通知使用权限」后由系统绑定（BIND_NOTIFICATION_LISTENER_SERVICE）。
+        -->
+        <service
+            android:name=".service.QuroNotificationListenerService"
+            android:exported="false"
+            android:label="通知读取"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".service.QuroTerminalKeepAliveService"
             android:exported="false"
@@ -453,6 +585,113 @@
                 <data android:mimeType="vnd.android.cursor.dir/vnd.com.ai.assistance.quro.terminal.sessions" />
             </intent-filter>
         </provider>
+
+        <!-- ══════════════════════════════════════════════════════════════
+             助手唤起与外部入口（ZorvAI 语音/指令服务）
+             ══════════════════════════════════════════════════════════════ -->
+
+        <!-- ① 语音唤起 / 长按电源键 / 耳机键 —— **在 Service 上注册**。
+             🔴 为什么必须是 Service：系统把 ASSIST 投给"默认数字助理应用"里注册了该 action 的
+                组件；注册成 Activity 会变成"拉起一整个界面"，而 VOICE_COMMAND（耳机键长按系统发的
+                就是它）与 VOICE_SEARCH_HANDS_FREE（蓝牙耳机免手）如果没人注册，耳机键永远唤不醒。
+             🔴 要真正生效还需用户把本应用设为「默认数字助理」。 -->
+        <service
+            android:name=".service.AssistantAssistService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.INFO" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.INFO" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.speech.action.VOICE_SEARCH_HANDS_FREE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.INFO" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.speech.action.WEB_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.INFO" />
+            </intent-filter>
+            <!-- 主动唤醒 -->
+            <intent-filter>
+                <action android:name="com.ai.assistance.quro.action.ACTIVATE_ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <!-- 第三方喂文本 -->
+            <intent-filter>
+                <action android:name="coloros.speech.action.THIRD_PARTY_MESSAGE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
+
+        <!-- ①-b 系统级语音交互服务 —— **默认数字助理的真正载体**。
+             🔴 Settings.Secure.voice_interaction_service 只接受 VoiceInteractionService 组件；
+                没有它，把本应用设为默认助理后长按电源键会「按了没反应」。
+             🔴 BIND_VOICE_INTERACTION 是系统签名级权限，只有系统能绑；不要改成 exported 放开。 -->
+        <service
+            android:name=".service.QuroVoiceInteractionService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/quro_voice_interaction" />
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".service.QuroVoiceInteractionSessionService"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionSessionService" />
+            </intent-filter>
+        </service>
+
+        <!-- ② 外部文本指令 —— Messenger 双向回执 + 广播指令并存 -->
+        <service
+            android:name=".service.AssistantDirectiveService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="com.ai.assistance.quro.action.TEXT_DIRECTIVE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
+
+        
+        
+        
+        <!-- ⑤ 显式广播指令 / 深链。🔴 SEND 已从 receiver 挪到 Activity（分享面板只列 Activity，
+             receiver 既不会出现在分享面板，也不会出现在文本选择菜单里）。 -->
+        <receiver
+            android:name=".core.directive.AssistantDirectiveReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.ai.assistance.quro.action.DIRECTIVE" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="quro" android:host="assistant" />
+            </intent-filter>
+        </receiver>
+
 
         <!-- 终端广播接收器：接收广播执行终端命令、获取终端状态等 -->
         <receiver
@@ -501,6 +740,7 @@
                 <action android:name="com.ai.assistance.quro.action.TERMINAL_SEND_INPUT" />
                 <action android:name="com.ai.assistance.quro.action.TERMINAL_GET_OUTPUT" />
                 <action android:name="com.ai.assistance.quro.action.TERMINAL_PICK_SESSION" />
+                <action android:name="com.ai.assistance.quro.RUN_COMMAND" />
                 <action android:name="android.intent.action.PICK" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="vnd.android.cursor.dir/vnd.com.ai.assistance.quro.terminal.sessions" />
@@ -568,6 +808,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 外部连接：OpenAI 兼容模型服务端点，绑 0.0.0.0（局域网可访问），Bearer 密钥校验 -->
+        <service
+            android:name=".service.QuroExternalAccessService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- 百分百开源本地音乐播放器：前台媒体播放服务 -->
         <service
             android:name=".service.QuroMediaService"
@@ -585,6 +831,23 @@
         <activity
             android:name="com.canhub.cropper.CropImageActivity"
             android:theme="@style/Theme.Quro.Crop"
+            tools:replace="android:theme" />
+
+        <!-- 🔴 桌面模式设置黑屏修复（2026-11-04）：libtaskbar 的设置页（MainActivity 等）
+             在本 App 的 DayNight 状态下出现「深底深字」不可读（用户实测截图）。
+             这里强制浅色 AppCompat 主题，库内布局的文字色按浅色渲染，恢复可读。
+             覆盖其所有可见设置面，防止漏网。 -->
+        <activity
+            android:name="com.farmerbb.taskbar.activity.MainActivity"
+            android:theme="@style/Theme.Quro.TaskbarSettings"
+            tools:replace="android:theme" />
+        <activity
+            android:name="com.farmerbb.taskbar.activity.EnableAdditionalSettingsActivity"
+            android:theme="@style/Theme.Quro.TaskbarSettings"
+            tools:replace="android:theme" />
+        <activity
+            android:name="com.farmerbb.taskbar.activity.DashboardActivity"
+            android:theme="@style/Theme.Quro.TaskbarSettings"
             tools:replace="android:theme" />
 
         <!-- Shizuku 客户端 Provider：Shizuku 管理器经此 binder 端点与本应用建立连接。
@@ -612,9 +875,11 @@
              系统「无障碍」列表出现 `Zorv AI` 与 `ZorvAI 设备控制` 两项，用户开两个开关才
              一半能力可用——这就是「权限重复没有融合」。现在本服务继承 DeviceControlService，
              一套生命周期同时承担 ZorvAI 工具与 harness 控制面；label 明确写清它管两件事。 -->
+        <!-- 无障碍服务由 system_server（UID 1000）跨进程 bind，exported 必须为 true；
+             访问控制由 BIND_ACCESSIBILITY_SERVICE 系统权限保证，第三方 App 无法绑定。 -->
         <service
             android:name=".service.QuroAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/qk_04410"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -701,6 +966,7 @@
             </intent-filter>
         </service>
 
+        
         <!-- 定时任务开机重排程接收器 -->
         <receiver
             android:name=".core.tools.QuroScheduleBootReceiver"
@@ -744,6 +1010,17 @@
         </receiver>
 
         <!-- 终端保活开机接收器：开机/应用更新后拉起终端保活服务，恢复默认会话存活 -->
+        <!-- DeepSeek Harness 唤醒看门狗：AlarmManager 到点叫醒进程。
+             静态注册是必须的 —— 进程被杀后系统仍要能实例化它，否则「唤醒」无从谈起。 -->
+        <receiver
+            android:name=".core.harness.QuroDshWatchdog$AlarmReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.ai.assistance.quro.action.DSH_WATCHDOG" />
+            </intent-filter>
+        </receiver>
+
         <receiver
             android:name=".receiver.QuroTerminalBootReceiver"
             android:enabled="true"
@@ -852,16 +1129,9 @@
             </intent-filter>
         </activity>
 
-        <!-- LSPosed 跨应用注入桥接收器：接收 QuroXposedModule 在被钩中目标包 Activity.onCreate 时
-             发出的前台 App 通知广播（导出以便跨 UID 接收；仅处理固定 action，不定义任何 ai.aci.permission.*）。 -->
-        <receiver
-            android:name=".core.privilege.QuroLsposeBridgeReceiver"
-            android:enabled="true"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.ai.assistance.quro.LSPOSED_APP_OPENED" />
-            </intent-filter>
-        </receiver>
+        <!-- 旧版 LSPosed 跨应用注入桥接收器已随 API 82 模块整体退役：
+             模块状态改由 XposedService 的 getScope()/getRunningTargets() 直接读取，
+             不再需要从被 Hook 进程回传广播。 -->
 
         <!-- APK 插件界面承载：插件没有自己的 Activity（独立 APK 不是系统安装的应用，
              系统 PackageManager 里查不到它，Activity 起不来），
@@ -895,6 +1165,19 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- 厂商助手入口 → Zorv AI 完整运行时的跨进程桥。
+             由 API 102 模块 / system_server / SystemUI / 厂商助手进程经 ContentResolver.call 调用，
+             让小布、超级小爱、Gemini、一圈即搜等入口能跑完整工具循环、Skills、MCP 与记忆。
+             刻意不声明 android:permission：system_server 与厂商 App 不可能持有本应用签名权限，
+             鉴权在 Provider.call 内按 Binder.getCallingUid() 白名单完成（见 QuroAgentBridgeProtocol）。 -->
+        <provider
+            android:name=".core.assistant.QuroAgentBridgeProvider"
+            android:authorities="com.ai.assistance.quro.agent"
+            android:enabled="true"
+            android:exported="true"
+            android:grantUriPermissions="false"
+            android:multiprocess="false" />
 
     </application>
 

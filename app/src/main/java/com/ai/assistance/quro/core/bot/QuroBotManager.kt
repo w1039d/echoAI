@@ -37,6 +37,8 @@ enum class QuroBotPlatform(val label: String) {
     QQ("QQ 机器人"),
     FEISHU("飞书机器人"),
     WECHAT(qstr(R.string.qk_00798)),
+    /** 桌面伙伴：不接 IM 适配器，只复用同一套无界面对话内核。 */
+    PET("桌面伙伴"),
 }
 
 /** 平台 → Quro 的入站消息。 */
@@ -245,7 +247,9 @@ class QuroBotManager(
             // 的真实耗时，避免「执行任务长」被过早掐断。
             val reply = try {
                 withTimeout(180_000) {
-                    replyEngine.reply(message.platform, message.userId, message.text)
+                    // 🔴 透传平台侧用户昵称：旧实现把 userId（openid，不透明串）当用户名
+                    //    写进提示词，AI 永远不知道用户叫什么（灵魂注入缺口 G12）。
+                    replyEngine.reply(message.platform, message.userId, message.text, message.userName)
                 }
             } catch (e: Exception) {
                 bd("E", "replyEngine.reply 超时/失败 platform=${message.platform} user=${message.userId}: ${e.message}")

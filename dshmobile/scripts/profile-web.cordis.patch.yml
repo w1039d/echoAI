@@ -55,6 +55,38 @@
     - id: dshmarketplace
       name: dshmarketplace-plugin
 
+# AI 插件管理工具（2026-10-29 用户诉状「插件没有做」）：tool-plugin-manager 行翻禁用。
+# 现象：设置→插件页能看到全部插件条目（后端与 UI 一直在跑），但 AI 工具面里没有
+# plugin_manager——模型的「装/卸/启/停插件」能力缺位，用户误判为「插件没做」。
+# 机制（root 行可翻的三条实证）：
+#   1) cordis-plugin-include/lib/index.js:86-102 applyEntryPatches 对无 insert 的顶层
+#      patch 行按 id 逐字段覆盖既有 entry——本行把 base 里 disabled:true 覆盖为 false；
+#   2) cordis-plugin-loader/lib/index.js:350 isJsExpr ? Boolean(evaluate(...)) : Boolean(disabled)
+#      ⇒ disabled:false 是显式启用的合法写法（与整行缺席同效，loader 判定为挂载）；
+#   3) dsh-scope/lib/index.js ScopedLayers.merge 以 global 为基底叠 scope 链 +
+#      dsh-tools/lib/index.js view() 的 inherited = global.tools + chainLayers
+#      ⇒ root 级（host plane）注册的工具对所有 agent scope 可见，经
+#      ctx.systemPrompt.tools(...wireSchemas) 进模型面（tool-surface-budget 门禁计量为证）。
+# 依赖四行已实证在位且启用：tools→dsh-tools / approval→dsh-user-approval /
+# permission→dsh-permission-presets / sandbox-policy→dsh-sandbox-policy；pluginManager
+# 服务由 plugin-manager 行条件启用（!!js !ctx.get('profileContext')，设备上恒真——
+# 设置→插件页打得开即活证）。
+# 审批面：plugin_manager 的每个动作（list_plugins/list_bundles/set_plugin/set_bundle/
+# install_bundle/remove_bundle/list_version_exemptions/set_version_exemption）都走
+# approveEscalation——danger-full-access 档自动批，否则逐次审批（dsh-plugin-manager/
+# lib/types/tools.js:92-98），开启不等于放开。
+# 为何只翻 root 行、不动 preset 行：buildMap 只索引 root 行与 group===true 的组内行，
+# 对象 config（preset-standard）内部的 plugins 不进 entryMap ⇒ preset 内副本不可被覆盖；
+# 整行重述 22 插件（备胎路线 A）会屏蔽上游 preset 更新，且 listPlugins 无从寻址。
+# root 副本启用后 preset 内副本保持禁用 ⇒ 不双注册。
+# 为何不启用 tool-plugin-market：其依赖的 pluginMarket 服务提供行
+# （@deepseek-ai/dsh-plugin-market lib/index.js:375 super(ctx,"pluginMarket")）在任何层
+# 都没有挂载，且 Config.indexes 默认空数组（无内置索引，须手动加索引 URL）⇒ 单独启用
+# 是静默 no-op。AI 市集需求已由 vendored dshmarketplace-plugin 双工具覆盖
+# （dshmarketplace_search/dshmarketplace_install，硬编码目录 + 移动可用徽章）。
+- id: tool-plugin-manager
+  disabled: false
+
 # 在外部应用打开（0.1.5 新增，桌面编排）：上游 host/client 探查 Finder/Terminal/编辑器目录，
 # Android 上没有等价候选。两条 row 关闭，改由注入层的会话头部入口 + 壳侧系统选择器（PathOpen）承担。
 - id: open-in-app
@@ -90,6 +122,22 @@
 - insert:
     - id: android-zorvai-tools
       name: '@dsh-android/dsh-android-zorvai-tools'
+
+# ZorvAI ⇄ Harness 互控 API 面（2026-10-29 用户诉状「开发个插件给 zorvAI 一个 api 接口让
+# zorvAI 任意调用他的插件、技能 skills」）：dsh-android-harness-api——把引擎的 ToolRuntime
+# 与 SkillRegistry 以 HTTP JSON 暴露在引擎自己的 webServer 上（127.0.0.1，不出设备）：
+#   GET  /api/harness/tools       列举可见工具（ctx.tools.schemas() 投影）
+#   POST /api/harness/tools/call  全管线执行任一工具（ctx.tools.execute()，visibility/
+#                                 UNKNOWN_TOOL/PTC collapse/审批门全部保留）
+#   GET  /api/harness/skills      列举技能目录（ctx.skills.list()）
+#   POST /api/harness/skills/load 加载技能完整定义（ctx.skills.get()，validateDefinition
+#                                 抛错转 500，是 market-skill-source-S1 修复的自诊断面）
+# 鉴权与 open-in-app/商城 U2 同款：每请求先问 connection.requestRejection（Host/Origin
+# 栅栏 + 登录 cookie），拒绝空体结束；请求体 1MiB 上限；execute 绝不抛错转错误 JSON。
+# 插件管理面（列举/装卸引擎侧插件）由 HarnessBridge.capabilities 覆盖，不做重复路由。
+- insert:
+    - id: android-harness-api
+      name: '@dsh-android/dsh-android-harness-api'
 
 # 工具链与环境设置面板（0.13.0 F1.3/F1.5，M3.2）：dsh-android-linux-env——工具链状态/环境配方/
 # 共享目录与镜像设置视图；同时是 shell-termux 写面栅栏（workspaceRoot/sharedDirs，见上文 L20-22）
@@ -205,7 +253,7 @@
 #
 # 修法：把执行器钉成快照内 node 的绝对路径（与上方 shell-termux 的 bashPath 同口径、
 # 同一份快照），从此这条链路**完全不读 process.execPath**。
-# 0.14.8（0.2.1-rc.2）：上游把该配置键从 nodeExecutable 改成 launch:{kind,executable}，语义不变。
+# 0.14.8（0.2.2-rc.5）：上游把该配置键从 nodeExecutable 改成 launch:{kind,executable}，语义不变。
 #
 # 【0.14.2 追加】上面这条「钉成 bin/node 绝对路径」只解决了 execPath 被污染，**没有解决 env**：
 # PTC 给子进程传的是显式过滤后的 env（ptc-runtime-node 的 STARTUP_ENVIRONMENT_NAMES 只放
@@ -226,7 +274,7 @@
 # 逆转条件：上游 NodePtcRuntime 自己解析执行世界里的 node（不再缺省取 process.execPath）后，本行可撤。
 - id: ptc-runtime
   config:
-    # 0.14.8 追版（0.2.1-rc.2）：上游删除 nodeExecutable，改为必填 launch 联合类型
+    # 0.14.8 追版（0.2.2-rc.5）：上游删除 nodeExecutable，改为必填 launch 联合类型
     # （ptc-runtime-node/src/config.ts：{kind:'node-script'|'embedded', executable, bootstrapPath?}）。
     # 不带 .default() ⇒ 缺省不再回落到 process.execPath，必须显式钉住；kind=node-script 时
     # heapFlag 仍排在 argv[1]（index.ts 的 ...packaged ? [] : [heapFlag]），故 wrapper 与 ptc-argv-L1 都保留。
@@ -234,22 +282,9 @@
       kind: node-script
       executable: /data/data/com.ai.assistance.quro/files/usr/libexec/dsh-node
 
-# Office→PDF（0.14.2 追版决策，2026-09-25 实测）——**显式禁用上游 web-app bundle 的 office-to-pdf 行**。
-# rc.1 新增该行（0.1.5 的 web-app bundle 里 office 零命中），它运行时依赖
-# @deepseek-ai/libreoffice-kit，而该依赖在本平台**无条件不可用**：
-#   libreoffice-kit 的 platformTarget() 只认 darwin/win32/linux-glibc ⇒ Android 下
-#   process.platform === 'android' 返回 undefined ⇒ resolveEngine() 落到
-#   `if (platform !== 'linux') throw new Error('Unsupported LibreOfficeKit host: android-x64')`
-#   —— **无条件抛**。152 MB 的 -wasm 引擎也救不了（同样被 platform !== 'linux' 挡掉），
-#   所以「补依赖」在本平台买不到任何能力，只会：① 快照 +10 MB JS 闭包；② 引入 MPL-2.0 依赖
-#   （本清单原本全为非 copyleft）。不禁该行的后果不是缺能力，而是 **boot 阶段崩**
-#   （Cannot find package '@deepseek-ai/libreoffice-kit'，设备实测），也就是该行本身挡路。
-# 上游对「没有转换器」的既定降级路径就是 UI 的 unavailable 提示（ui-sidebar-documentpreview
-# README：移除 remote.officeToPdf 注入即恢复不可用指引）⇒ 禁行 = 用上游自己的降级面。
-# 凭据：check-engine-overlay 正向闭包的 RUNTIME_MISSING_OK 登记了同一条（两处必须同进同出）。
-# 逆转条件：出现 Android 上真能跑的引擎实现 ⇒ 同时删掉本行与那条豁免。
-- id: office-to-pdf
-  disabled: true
+# 0.2.2-rc.5 追版：上游把 office-to-pdf 重组为 office-kit（@deepseek-ai/dsh-office-kit），
+# 该 desktop-only 包不在 Android deploy 闭包/overlay 内，行自然不挂载，无需再显式禁用。
+# 旧的 office-to-pdf 禁用块在上游已无对应行（禁用即空指向），故随追版删除。
 # Official 0.2.0-rc.2 desktop product telemetry/analytics are not Android services.
 # Retain the shared otel service and official ui-settings-session-log upload control.
 - id: desktop-product-telemetry

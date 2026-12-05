@@ -15,7 +15,7 @@ import com.ai.assistance.quro.core.shizuku.QuroShizuku
 import com.ai.assistance.quro.core.privilege.QuroTerminalPrivilegeBridge
 import com.ai.assistance.quro.terminal.privilege.TerminalPrivilegeBridgeHolder
 import com.ai.assistance.quro.core.terminal.QuroTerminalSessionManager
-import com.ai.assistance.quro.core.QuroInboxWatcher
+import com.ai.assistance.quro.core.hint.ExternalHintDispatcher
 import com.ai.assistance.quro.service.QuroTerminalKeepAliveService
 import com.ai.assistance.quro.service.QuroTerminalAciService
 import com.ai.assistance.quro.ui.QuroPersonaViewModel
@@ -25,6 +25,8 @@ import com.ai.assistance.quro.workflow.data.RunStore
 import com.ai.assistance.quro.workflow.executor.WorkflowEngine
 import com.ai.assistance.quro.workflow.trigger.TriggerEngine
 import com.ai.assistance.quro.kaleidobox.android.KaleidoBoxHost
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * 应用入口（原创）。
@@ -80,15 +82,9 @@ class QuroApplication : Application(), Configuration.Provider {
         // 为 false，整条通道自动降级，不影响墨语言主链路。
         com.ai.assistance.quro.core.moyu.QuroShizukuShell.install()
         QuroCrashLogger.install(this)
-        // LSPosed 作用域标记自愈：每次启动先清除旧标记；若本应用被 LSPosed 纳入作用域，
-        // QuroXposedModule 会在 attachBaseContext 的 Xposed 钩子（afterHookedMethod）重新写入，
-        // 使 QuroLSPosed.isAppInScope() 真实反映「当前是否处于作用域」，取消作用域后随下次启动自愈。
-        // 文件名 ".lsposed_scope" 必须与 QuroXposedModule.SCOPE_MARKER 保持一致；此处不得引用该类，
-        // 否则会把 xposed 桩类拉进常规运行路径触发 NoClassDefFoundError。
-        try {
-            java.io.File(filesDir, ".lsposed_scope").delete()
-        } catch (_: Throwable) {
-        }
+        // LSPosed 作用域不再靠 ".lsposed_scope" 标记文件推断（旧版 API 82 的做法）。
+        // 现代模块通过 XposedService 的 getScope() / getRunningTargets() 由框架直接给出真实状态，
+        // 见 QuroModuleServiceState；这里不再做任何标记文件读写。
     }
 
     /**
@@ -154,6 +150,13 @@ class QuroApplication : Application(), Configuration.Provider {
             return
         }
 
+        // LSPosed 现代模块（API 102）：注册框架服务监听。XposedProvider 可能先于 onCreate 收到
+        // binder，XposedServiceHelper 内部会缓存并在此处回放，因此这里注册不会漏掉连接。
+        // 只注册一次；拿到 service 后才能写 RemotePreferences 与读取真实作用域。
+        runCatching {
+            com.ai.assistance.quro.core.xposed.QuroModuleServiceState.install(this)
+        }
+
         // 集群（tool-first 重写）：工具注册在 buildQuroRegistry 内完成；此处初始化运行时 + 事件桥。
         runCatching {
             com.ai.assistance.quro.core.cluster.ClusterRuntime.init(this)
@@ -192,6 +195,20 @@ class QuroApplication : Application(), Configuration.Provider {
         try {
             TerminalPrivilegeBridgeHolder.set(QuroTerminalPrivilegeBridge(applicationContext))
         } catch (_: Throwable) {}
+        // Termux = 完整移植的 Termux 官方宿主。由于 app 的 Application 类是 QuroApplication
+        // （library manifest 里的 TermuxApplication 不会生效），此处手动执行 TermuxApplication
+        // 的初始化序列（SharedProperties/ShellManager/主题/ShellEnvironment/AM socket/崩溃处理），
+        // 否则 TermuxService.onCreate() 里 getProperties() 会拿到 null 而崩溃。
+        try {
+            com.ai.assistance.quro.termux.shared.termux.crash.TermuxCrashUtils.setDefaultCrashHandler(applicationContext)
+            com.ai.assistance.quro.termux.shared.termux.settings.properties.TermuxAppSharedProperties.init(applicationContext)
+            com.ai.assistance.quro.termux.shared.termux.shell.TermuxShellManager.init(applicationContext)
+            com.ai.assistance.quro.termux.shared.termux.theme.TermuxThemeUtils.setAppNightMode(applicationContext)
+            com.ai.assistance.quro.termux.shared.termux.shell.command.environment.TermuxShellEnvironment.init(applicationContext)
+            runCatching {
+                com.ai.assistance.quro.termux.shared.termux.shell.am.TermuxAmSocketServer.setupTermuxAmSocketServer(applicationContext)
+            }
+        } catch (_: Throwable) {}
         // 以下四项均为「启动期增强初始化」，任一失败都不应让用户进不去 App：
         //  - 导入工具加载
         //  - 本地 MCP 服务器拉起
@@ -202,9 +219,22 @@ class QuroApplication : Application(), Configuration.Provider {
         try {
             // 载入持久化的「导入工具」（AI 自写 / 用户粘贴 JSON 导入），使其在所有会话默认可用
             QuroImportedToolRegistry.load(applicationContext)
+            // 注册「助手能力表」：外部指令面 / 快捷磁贴 / 分享 / 选中文本 / 能力广场 共用同一份事实。
+            // 幂等，重复调用只会覆盖同 id 项，不会重复插入。
+            com.ai.assistance.quro.core.assistant.AssistantBuiltinSkills.registerAll()
+            // 长按图标的快捷方式（能力广场 / 新对话）；失败只记日志，绝不影响启动
+            com.ai.assistance.quro.core.assistant.AssistantShortcuts.install(applicationContext)
             // 自动拉起 AI 部署的本地 MCP 服务器，使其随应用启动即恢复可用（界面自动拉取注册）
             QuroLocalMcpManager.startAll(applicationContext)
-            // 🔴 互控桥自愈（2026-10-26 真机事故）：桥原先**只在「引擎每次 spawn 前」**建一次，
+            //    写进配置，过期即 401，且 bearerFor 刷新链路无人调用。这里注入后，每次请求
+            //    都会走「OAuth token 优先 + 过期自动用 refresh_token 换新」。
+            com.ai.assistance.quro.core.mcp.QuroMcpClient.tokenProvider = { alias, cfg ->
+                com.ai.assistance.quro.core.mcp.QuroMcpOAuth.bearerFor(applicationContext, alias, cfg)
+            }
+            // 审批「总是允许」持久化回填：启动时把上次「总是允许」的工具集灌回
+            //    ApprovalMemory，重启后不再重复弹卡。
+            com.ai.assistance.quro.core.chat.ApprovalPersist.load(applicationContext)
+            // 互控桥自愈：桥原先**只在「引擎每次 spawn 前」**建一次，
             // 而引擎一次都没成功起来过时，它就一次都没建过 —— 实测后果：`<dshHome>/zorvai-tools.json`
             // 不存在、127.0.0.1 上没有任何 /tool 监听，harness 侧只剩元工具 zorvai_bridge，
             // `zorvai_*` / `mcp__zorvai__*` 两条通道全空。这里应用启动就建一遍，与引擎生命周期解耦。
@@ -252,6 +282,18 @@ class QuroApplication : Application(), Configuration.Provider {
         } catch (e: Throwable) {
             android.util.Log.e("QuroApplication", "插件框架初始化失败（不影响主流程）", e)
         }
+        // 外部连接（OpenAI 兼容端点）：绑定端口状态流 + 开关为开时自动把服务拉起来。
+        // 🔴 此前服务只在设置页拨开关那一刻启动；应用被杀/重启后端点直接消失，
+        // 外部客户端连不上 → 用户看到的就是"外部连接根本不能用"。现在随应用启动自愈。
+        try {
+            val extPrefs = com.ai.assistance.quro.core.external.QuroExternalAccessPrefs
+            extPrefs.attach(applicationContext)
+            if (extPrefs.isEnabled(applicationContext)) {
+                com.ai.assistance.quro.service.QuroExternalAccessService.start(applicationContext)
+            }
+        } catch (e: Throwable) {
+            android.util.Log.e("QuroApplication", "外部连接服务启动失败（不影响主流程）", e)
+        }
         // 心跳孵化：偏好就绪后启动全局后台循环（AtomicBoolean 守卫避免重复启动；默认开启）
         QuroPersonaViewModel.initHeartbeat(applicationContext)
         if (QuroPersonaViewModel.heartbeatEnabled.value) {
@@ -274,6 +316,16 @@ class QuroApplication : Application(), Configuration.Provider {
         try {
             QuroTerminalSessionManager.load(applicationContext)
             QuroTerminalSessionManager.ensureDefaultAsync(applicationContext, installIfMissing = true)
+            // 把「界面活跃」回调塞给 terminal-core：用户正在 Harness 界面里时，
+            // 定时看门狗不再替他启动引擎（避免「手动启动却被强行接管」）
+            runCatching {
+                com.ai.assistance.quro.terminal.ui.HarnessUiWatcher.onEnter = {
+                    com.ai.assistance.quro.core.harness.QuroDshKeepAlive.setUiActive(true)
+                }
+                com.ai.assistance.quro.terminal.ui.HarnessUiWatcher.onExit = {
+                    com.ai.assistance.quro.core.harness.QuroDshKeepAlive.setUiActive(false)
+                }
+            }
             QuroTerminalKeepAliveService.ensureStarted(applicationContext)
             // 同时启动终端 ACI 服务，确保跨进程能力可用
             QuroTerminalAciService.ensureStarted(applicationContext, installIfMissing = true)
@@ -302,12 +354,32 @@ class QuroApplication : Application(), Configuration.Provider {
         } catch (e: Throwable) {
             android.util.Log.e("QuroApplication", "KaleidoBox 初始化失败（不影响主流程）", e)
         }
-        // issue #13：外部事件唤醒 / 前置钩子。监听 quro_inbox/ 目录，把外部写入的文件
-        // 作为「系统提醒」注入当前对话（去重/静音/限流内置）。失败绝不影响主流程。
+        // 外部事件唤醒：目录监听、广播、ACI 三条投递通道汇到统一分发器，
+        // 由它完成去重、合并、静音与自动唤醒。失败绝不影响主流程。
         try {
-            QuroInboxWatcher.start(applicationContext)
+            ExternalHintDispatcher.start(applicationContext)
         } catch (e: Throwable) {
-            android.util.Log.e("QuroApplication", "InboxWatcher 启动失败（不影响主流程）", e)
+            android.util.Log.e("QuroApplication", "外部提示运行时启动失败（不影响主流程）", e)
+        }
+        // 宠物形象素材预热：内置包落盘（23MB 分片）与目录扫描放到后台线程，
+        // 桌宠服务挂窗时直接命中内存缓存，冷启动不再把这些 IO 压到主线程。
+        kotlinx.coroutines.CoroutineScope(Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
+            .launch {
+                runCatching {
+                    com.ai.assistance.quro.core.pet.PetAppearanceResolver.load(applicationContext)
+                }
+            }
+        // 桌面宠物冷启动自愈：开关持久化在 QuroVoiceFeaturePrefs，但进程被回收（划掉任务、
+        // 厂商省电策略、系统重启）后从没有入口重新拉起服务 —— 开机广播只管 BOOT_COMPLETED，
+        // 「退出软件再打开」这条最常见的路径完全漏了，设置里显示已开启、桌面却没有宠物。
+        // 放到主线程消息队列尾部：onCreate 后面还有终端 / 插件 / 工作流等重初始化，
+        // 立刻 startForegroundService 可能因主线程被占满触发前台服务启动超时。
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try {
+                com.ai.assistance.quro.service.QuroDesktopPetService.ensureStarted(applicationContext)
+            } catch (e: Throwable) {
+                android.util.Log.w("QuroApplication", "桌宠自愈失败（不影响主流程）", e)
+            }
         }
     }
 }

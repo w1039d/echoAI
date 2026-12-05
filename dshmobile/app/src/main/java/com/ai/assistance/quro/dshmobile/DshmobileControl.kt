@@ -96,6 +96,29 @@ object DshmobileControl {
   /** 引擎 HTTP 端点（仅端点；带 token 的完整 URL 由工作台 UI 自己交换 cookie）。 */
   fun engineUrl(): String = runCatching { EngineProbe.ENGINE_URL }.getOrElse { "http://127.0.0.1:4145" }
 
+  /**
+   * #493：带启动令牌的完整 Web URL（可直接粘贴到浏览器打开）。
+   *
+   * 引擎每个启动代次都会在 engine.log 印一行 `dsh web: http://127.0.0.1:4145/?token=<…>`。
+   * 直接 GET 裸端点会被 401 鉴权栅栏挡回（此前 action=url 只回裸端点，
+   * 用户侧就是「http://127.0.0.1:4145 无法打开」）；带上 `?token=` 后由服务端
+   * 303 Set-Cookie 完成首次鉴权，浏览器后续即可正常访问。
+   *
+   * 提取不到本代令牌（日志被清/引擎刚重启还没印）时**绝不编造 token**，
+   * 回裸端点并说明改用 action=open。
+   */
+  fun engineWebUrl(context: Context): String {
+    val app = context.applicationContext
+    val token = runCatching { EngineAuth.tokenFromLog(app) }.getOrNull()
+    return if (token.isNullOrBlank()) {
+      engineUrl() +
+        "\n（未提取到本代启动令牌，直接打开会被 401 挡回；请改用 action=open 打开工作台，鉴权由它自己处理）"
+    } else {
+      engineUrl() + "/?token=" + token +
+        "\n（以上链接含一次性启动令牌，可直接粘贴到浏览器打开；界面入口也可用 action=open）"
+    }
+  }
+
   // ── 状态 ────────────────────────────────────────────────────────────────────
 
   /** 一行式状态总览（探活 + 端口 + 运行时树 + 凭据 + 服务 + patch 层）。 */
@@ -295,18 +318,23 @@ object DshmobileControl {
    *
    * @param sessionId 续用既有会话（多轮上下文）；null = 新建。
    * @param timeoutMs 整个回合的预算（agent 干活可能很慢，默认 10 分钟）。
+   * @param onProgress 进度回调（#498：harness 派活是分钟级长跑，调用方需要知道
+   *   「已到哪一步」才能在 AI 行动追踪面板上呈现，否则用户只看到空白等待）。
+   *   回调在轮询线程上同步调用，实现方必须**非阻塞**（只做轻量 UI 状态上报）。
    */
   fun dispatchTask(
     context: Context,
     task: String,
     sessionId: String? = null,
     timeoutMs: Long = 600_000L,
+    onProgress: (String) -> Unit = {},
   ): DshResult {
     val app = context.applicationContext
     val body = task.trim()
     if (body.isEmpty()) return DshResult(false, "任务文本为空")
     val up = start(app, 120_000L)
     if (!up.ok) return DshResult(false, "引擎未就绪，无法派任务\n" + up.text)
+    onProgress("引擎已就绪，正在校验 harness 模型配置…")
 
     val catalog = rpc(app, "session/modelCatalog", JSONObject())
     val defaultModel = catalog?.optJSONObject("result")?.optJSONObject("value")?.optJSONObject("default")
@@ -321,6 +349,7 @@ object DshmobileControl {
 
     val sid = sessionId?.takeIf { it.isNotBlank() } ?: createSession(app)
       ?: return DshResult(false, "创建 harness 会话失败（session/create 无回执）")
+    onProgress("会话 $sid 已就绪，任务已下发，等待 harness 执行…")
 
     val requestId = "zorvai-" + System.currentTimeMillis() + "-" + (0..9999).random()
     val promptArgs = JSONObject().put("request", JSONObject()
@@ -332,7 +361,9 @@ object DshmobileControl {
     if (promptResp == null) return DshResult(false, "任务下发失败（session/prompt 无回执；引擎可能正忙）")
 
     val deadline = System.currentTimeMillis() + timeoutMs
+    val startedAt = System.currentTimeMillis()
     var lastText = ""
+    var lastReportAt = 0L
     while (System.currentTimeMillis() < deadline) {
       val texts = assistantTexts(app, sid)
       if (texts.isNotEmpty()) lastText = texts.last().second
@@ -346,6 +377,13 @@ object DshmobileControl {
           appendLine()
           append(lastText.ifBlank { "（agent 未产出文本答复）" })
         })
+      }
+      // #498：节流上报进度（每 10s 一条），让长跑过程对用户可见。
+      val now = System.currentTimeMillis()
+      if (now - lastReportAt >= 10_000L) {
+        lastReportAt = now
+        val secs = (now - startedAt) / 1000
+        onProgress("harness 执行中（已 ${secs}s / 预算 ${timeoutMs / 1000}s，会话 $sid）…")
       }
       try { Thread.sleep(2_000) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
     }
@@ -401,11 +439,55 @@ object DshmobileControl {
     return null
   }
 
+  /**
+   * 发现会话日志的真实游标（最后一条事件的 seq）。
+   *
+   * 为什么需要：[assistantTexts] 的 throughSeq 是含端游标，只有拿到「最后一条事件的
+   * seq」才能把整页收全。`session/follow` 的 opening frame 才带游标，但那是 WebSocket
+   * 专有通道，ZorvAI 的 POST RPC 用不了；`session/list`/`session/summary` 均无游标字段。
+   *
+   * 发现手法：利用服务端的越界报错反推。传 Number.MAX_SAFE_INTEGER（safe integer
+   * 校验上限，必过 validatePageRequest），服务端必然回
+   * `session page through seq X is past cursor N`（HTTP 200，错误在 result.error.message），
+   * 正则取 N 即真实游标。
+   *
+   * @return 游标值；探查失败（网络中断、会话未注册、报文形态变化）返回 null，
+   *   调用方回退 throughSeq=0 的旧行为。
+   */
+  private fun sessionCursor(app: Context, sid: String): Long? {
+    val probe = JSONObject().put("request", JSONObject()
+      .put("address", JSONObject().put("kind", "session").put("sessionId", sid))
+      .put("throughSeq", MAX_THROUGH_SEQ)
+      .put("maxMessages", 1))
+    val resp = rpc(app, "session/page", probe, 10_000) ?: return null
+    val message = resp.optJSONObject("result")?.optJSONObject("error")?.optString("message").orEmpty()
+    return parseCursorFromError(message)
+  }
+
+  /**
+   * 从 `session/page` 的越界报错里解析真实游标（纯函数，直测）。
+   *
+   * 服务端原文（`dsh-api-session-controller` page()）：
+   * `session page through seq ${throughSeq} is past cursor ${sourceCursor}`。
+   * 主正则钉死这句话；上游改文案时兜底正则争取还能取到值；两者都失配返回 null
+   * （调用方回退旧行为，绝不猜）。
+   */
+  internal fun parseCursorFromError(message: String): Long? {
+    if (message.isBlank()) return null
+    return CURSOR_RE.find(message)?.groupValues?.get(1)?.toLongOrNull()
+      ?: CURSOR_RE_FALLBACK.find(message)?.groupValues?.get(1)?.toLongOrNull()
+  }
+
   /** 取会话页里全部 assistant 文本（seq, text），按 seq 升序。 */
   private fun assistantTexts(app: Context, sid: String): List<Pair<Long, String>> {
+    // throughSeq 是**含端游标**（官方 schema：「Inclusive log cut obtained from the
+    // corresponding follow opening frame」），paginate 从 throughSeq 倒序收集。写死 0
+    // 只会拿到 events[0] 一条，assistant/message 永远缺席——派活「执行完成但无文本
+    // 答复」的根因。先探真实游标，探查失败才回退旧值。
+    val cursor = sessionCursor(app, sid)
     val args = JSONObject().put("request", JSONObject()
       .put("address", JSONObject().put("kind", "session").put("sessionId", sid))
-      .put("throughSeq", 0)
+      .put("throughSeq", cursor ?: 0L)
       .put("maxMessages", 400))
     val resp = rpc(app, "session/page", args, 10_000) ?: return emptyList()
     val records = resp.optJSONObject("result")?.opt("value")?.let { value ->
@@ -440,6 +522,32 @@ object DshmobileControl {
     }
     return out
   }
+
+  // ── Harness API 面（#506：ZorvAI 任意调用 harness 的工具与技能）─────────────
+
+  /**
+   * 列举 harness 已装配的全部可见工具（插件工具 zorvai_*、各内置插件工具、
+   * bash/web 等引擎原生工具）。实现 = [HarnessApi.toolsList]（HTTP JSON 面，
+   * 鉴权重试与 [rpc] 同纪律）。
+   */
+  fun harnessToolsList(context: Context): DshResult = HarnessApi.toolsList(context)
+
+  /**
+   * 让 ZorvAI 的 AI **任意调用** harness 的任一工具（引擎全管线执行：visibility、
+   * UNKNOWN_TOOL、审批门全部保留，与 harness 里模型发起调用语义一致）。
+   *
+   * @param name 工具名（从 [harnessToolsList] 拿）。
+   * @param toolArgs 工具实参 JSON；null = 空对象。
+   * @param timeoutSeconds 引擎侧执行超时秒数；null = 120s。夹取 [1, 600]。
+   */
+  fun harnessToolCall(context: Context, name: String, toolArgs: JSONObject?, timeoutSeconds: Int?): DshResult =
+    HarnessApi.toolCall(context, name, toolArgs, timeoutSeconds)
+
+  /** 列举 harness 技能库（dsh-skill 注册表，含商城技能 dsh-plugin-store 等）。 */
+  fun harnessSkillsList(context: Context): DshResult = HarnessApi.skillsList(context)
+
+  /** 加载一个技能的完整定义（markdown 正文）。 */
+  fun harnessSkillLoad(context: Context, name: String): DshResult = HarnessApi.skillLoad(context, name)
 
   // ── RPC 信封 ────────────────────────────────────────────────────────────────
 
@@ -501,4 +609,13 @@ object DshmobileControl {
       DshResult(false, "写入 key 失败：" + (t.message ?: t.javaClass.simpleName))
     }
   }
+
+  /** Number.MAX_SAFE_INTEGER：session/page 的 throughSeq 必须是非负 safe integer，这是上限。 */
+  private const val MAX_THROUGH_SEQ = 9_007_199_254_740_991L
+
+  /** 主正则：服务端越界报错 `session page through seq X is past cursor N`。 */
+  private val CURSOR_RE = Regex("""past cursor (-?\d+)""")
+
+  /** 兜底正则：上游改文案时只要还带 `cursor N` 形态就能取到值。 */
+  private val CURSOR_RE_FALLBACK = Regex("""cursor[:\s]+(-?\d+)""")
 }

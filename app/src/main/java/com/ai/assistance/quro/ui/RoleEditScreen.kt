@@ -1,22 +1,30 @@
 package com.ai.assistance.quro.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import com.canhub.cropper.CropImageContract
+import com.canhub.cropper.CropImageContractOptions
+import com.canhub.cropper.CropImageOptions
+import com.canhub.cropper.CropImageView
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -26,7 +34,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -78,15 +85,15 @@ import com.ai.assistance.quro.core.cluster.RoleRegistry
  * `QuroAidlAciCenterScreen`：`Scaffold + TopAppBar + actions + verticalScroll`），
  * 这里直接对齐—— TopAppBar 右侧放保存，表单整页可滚，底部按钮不再被裁。
  *
- * ## 为什么把「人格卡」做成可折叠而不是删掉
+ * ## 灵魂注入（2026-11-06 解耦后的现状）
  *
- * 角色的深度 = 人格卡（角色设定/描述）× 集群职责/禁忌/技能。
- * 只在设置页配职责、却不管人格卡 → 角色照样单薄。所以这里保留只读预览 +
+ * 角色的深度 = 灵魂注入 × 集群职责/禁忌/技能，全部自持在集群档案（quro_cluster_roles.json），
+ * 与「设置 → 人格」零关联。内置角色（主持/角色卡系）只读展示 + 可恢复默认；自建角色自由编辑。
  * 缺内容时的醒目提示，但**默认折叠**，避免一进来就是一大段灰字占满屏。
  *
  * 真正的编辑入口在「设置 → 人格」（那里已是完整编辑器），不重复造。
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun RoleEditScreen(
     role: RoleProfile,
@@ -101,11 +108,100 @@ fun RoleEditScreen(
         runCatching { QuroPersonaRepository(ctx).get(role.personaId) }.getOrNull()
     }
 
+    // 🔴 灵魂解耦（2026-11-06）：集群角色自己的灵魂注入 —— 自持在集群档案，
+    // 不再依赖人格卡。旧档案为空时回读一次人格卡作初始值（只读迁移）。
+    val initialSoul = remember(role.personaId) {
+        role.soulInjection.ifBlank {
+            runCatching { QuroPersonaRepository(ctx).get(role.personaId)?.roleSetting.orEmpty() }.getOrDefault("")
+        }
+    }
+    var soul by remember(role.personaId) { mutableStateOf(initialSoul) }
+    // 🔴 恢复默认灵魂（2026-11-06）：内置角色卡播种/建角的灵魂是种子文本，被改/删后
+    // 可一键恢复。主持恢复为内置誓言；手动创建/动态造角的角色没有默认灵魂（不显示按钮）。
+    val defaultSoul = remember(role.personaId, isHost) {
+        if (isHost) {
+            RoleRegistry.HOST_OATH
+        } else {
+            runCatching {
+                val cardId = role.personaId
+                    .removePrefix("persona_cluster_")
+                    .replace(Regex("_(seed|[0-9a-fA-F]{6})$"), "")
+                com.ai.assistance.quro.core.cluster.ClusterRoleCards.byId(cardId)?.persona.orEmpty()
+            }.getOrDefault("")
+        }
+    }
+    // 🔴 用户最终裁定（2026-11-06）：所有角色（含主持）的灵魂注入**一律可编辑**，
+    //    编辑器就是灵魂注入本身（与人格页灵魂注入编辑器同形态）。内置角色额外提供恢复默认。
+    var name by remember(role.personaId) { mutableStateOf(role.name.ifBlank { persona?.name.orEmpty() }) }
+    // 🔴 灵魂卡完整功能（2026-11-06 用户裁定）：描述/开场白/聊天设定/图片头像/标签chips
+    var description by remember(role.personaId) {
+        mutableStateOf(role.description.ifBlank { persona?.description.orEmpty() })
+    }
+    var opening by remember(role.personaId) {
+        mutableStateOf(role.opening.ifBlank { persona?.opening.orEmpty() })
+    }
+    var chatSetting by remember(role.personaId) {
+        mutableStateOf(role.chatSetting.ifBlank { persona?.chatSetting.orEmpty() })
+    }
+    var avatarUri by remember(role.personaId) {
+        mutableStateOf(role.avatarUri.ifBlank { persona?.avatarUri.orEmpty() })
+    }
+    // 🔴 角色类型（2026-11-07 用户裁定）：全页只有这一处「角色类型」。
+    // 旧版这里是一套 QuroTagRepository 语气标签（多选），分组 2 又有一套 RoleKind
+    // 固定枚举（单选），两套各写各的字段 —— 正是「固定死、和标签各走各的」。
+    // 现在统一到 QuroRoleTypeRepository：单选、可切换、可自定义添加。
+    // 老档案的多个 tag 取第一个作为当前类型，并自动登记成自定义类型，绝不丢数据。
+    val initialTypeName = remember(role.personaId) {
+        val legacy = role.tags.firstOrNull { it.isNotBlank() }
+        when {
+            legacy != null -> {
+                com.ai.assistance.quro.core.cluster.QuroRoleTypeRepository
+                    .ensureLegacy(ctx, legacy, role.role)
+                legacy
+            }
+            role.role == RoleKind.HOST -> "专家" // 主持不显示类型区，仅占位避免空值
+            else -> role.role.label
+        }
+    }
+    var selectedType by remember(role.personaId) { mutableStateOf(initialTypeName) }
+    // 头像：选图 → 圆形裁剪 → 复制私有目录（与人格页灵魂编辑同流程）
+    val cropLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        com.canhub.cropper.CropImageContract()
+    ) { result ->
+        if (result.isSuccessful) {
+            result.uriContent?.let { cropped ->
+                runCatching {
+                    val dir = java.io.File(ctx.filesDir, "quro_avatars")
+                    dir.mkdirs()
+                    val dst = java.io.File(dir, "${role.personaId}.jpg")
+                    ctx.contentResolver.openInputStream(cropped)?.use { input ->
+                        dst.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    avatarUri = dst.absolutePath
+                }
+            }
+        }
+    }
+    val imagePicker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri: android.net.Uri? ->
+        uri?.let {
+            cropLauncher.launch(
+                com.canhub.cropper.CropImageContractOptions(
+                    it,
+                    com.canhub.cropper.CropImageOptions(
+                        guidelines = com.canhub.cropper.CropImageView.Guidelines.ON,
+                        cropShape = com.canhub.cropper.CropImageView.CropShape.OVAL,
+                    ),
+                )
+            )
+        }
+    }
+
+
     var duties by remember { mutableStateOf(role.duties.joinToString("、")) }
     var taboos by remember { mutableStateOf(role.taboos.joinToString("、")) }
     var skills by remember { mutableStateOf(role.skills.joinToString("、")) }
-    // #215：角色类型标签（可添加、带内容，参考灵魂注入标签）
-    var tags by remember { mutableStateOf(role.tags.joinToString("、")) }
     // #190：绑定的真技能（id）。与上面的「技能标签」不同 —— 这里选的是技能库里的真技能，
     // 勾上之后技能正文会真正注入该角色的系统提示词。
     var skillIds by remember { mutableStateOf(role.skillIds) }
@@ -133,17 +229,22 @@ fun RoleEditScreen(
     // 而模型配置是 65536）—— skills 需要大量上下文与输出，这层必须去掉。
     var seeOthers by remember { mutableStateOf(role.context.seeOtherRoles) }
     var modelOpen by remember { mutableStateOf(false) }
-    var personaOpen by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
 
     fun split(s: String) = s.split('、', ',', '，', '\n')
         .map { it.trim() }.filter { it.isNotBlank() }
 
     // 脏检查：没改就不该拦用户返回
-    val dirty = duties != role.duties.joinToString("、") ||
+    val dirty = name != (role.name.ifBlank { persona?.name.orEmpty() }) ||
+        description != (role.description.ifBlank { persona?.description.orEmpty() }) ||
+        opening != (role.opening.ifBlank { persona?.opening.orEmpty() }) ||
+        chatSetting != (role.chatSetting.ifBlank { persona?.chatSetting.orEmpty() }) ||
+        avatarUri != (role.avatarUri.ifBlank { persona?.avatarUri.orEmpty() }) ||
+        selectedType != initialTypeName ||
+        soul != initialSoul ||
+        duties != role.duties.joinToString("、") ||
         taboos != role.taboos.joinToString("、") ||
         skills != role.skills.joinToString("、") ||
-        tags != role.tags.joinToString("、") ||
         skillIds != role.skillIds ||
         modelId != role.modelProfileId ||
         (if (isHost) RoleKind.HOST else kind) != role.role ||
@@ -162,12 +263,20 @@ fun RoleEditScreen(
         RoleRegistry.upsert(
             ctx,
             role.copy(
+                name = name.trim(),
+                description = description.trim(),
+                opening = opening.trim(),
+                chatSetting = chatSetting.trim(),
+                avatarUri = avatarUri,
+                // 单一真源：一个角色只写一个类型名；能力档位由类型库随切换同步。
+                // 主持是集群唯一身份，不参与类型体系，tags 保持为空。
+                tags = if (isHost) emptyList() else listOf(selectedType),
+                soulInjection = soul.trim(),
                 modelProfileId = modelId,
                 role = if (isHost) RoleKind.HOST else kind,
                 duties = split(duties),
                 taboos = split(taboos),
                 skills = split(skills),
-                tags = split(tags),
                 skillIds = skillIds,
                 context = ctxPolicy,
                 version = role.version + 1,
@@ -180,6 +289,9 @@ fun RoleEditScreen(
         if (dirty) confirmExit = true else onBack()
     }
 
+    // 角色类型的新建/编辑/删除已内聚到 RoleTypeSection（ui/RoleTypeUi.kt），
+    // 这里不再挂第二套「标签管理器」，全页只保留一个角色类型入口。
+
     Scaffold(
         containerColor = cs.background,
         topBar = {
@@ -191,7 +303,7 @@ fun RoleEditScreen(
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            persona?.name ?: role.personaId,
+                            role.name.ifBlank { persona?.name ?: role.personaId },
                             style = MaterialTheme.typography.bodySmall,
                             color = cs.onSurfaceVariant,
                         )
@@ -229,54 +341,90 @@ fun RoleEditScreen(
                 colors = CardDefaults.cardColors(containerColor = cs.surfaceVariant.copy(alpha = 0.35f)),
             ) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val thin = persona == null ||
-                        persona.roleSetting.isBlank() || persona.description.isBlank()
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    // 🔴 灵魂卡完整形态（2026-11-06 用户终裁）：与人格页灵魂编辑同字段集 ——
+                    // 图片头像 / 名称 / 描述 / 角色设定(灵魂注入) / 开场白 / 聊天设定 / 标签(=角色类型)。
+                    // 集群角色的灵魂存集群自己的档案，与「设置 → 人格」零关联。
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        com.ai.assistance.quro.ui.AvatarContent(avatarUri, name.ifBlank { "角色" }, 64)
+                        Spacer(Modifier.width(16.dp))
+                        Column {
+                            Text(
+                                if (avatarUri.isNotBlank()) "图片头像" else "头像",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (avatarUri.isNotBlank()) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedButton(
+                                onClick = { imagePicker.launch("image/*") },
+                                modifier = Modifier.padding(top = 4.dp),
+                            ) {
+                                Icon(Icons.Filled.Edit, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (avatarUri.isNotBlank()) "更换 / 裁剪图片" else "选择 / 裁剪图片")
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                    }
+
+                    HorizontalDivider(Modifier.padding(vertical = 4.dp))
+
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("灵魂卡名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = description,
+                        onValueChange = { description = it },
+                        label = { Text("描述") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                    )
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         Text(
-                            "人格卡",
-                            style = MaterialTheme.typography.titleSmall,
+                            "角色设定（系统提示词核心 · 灵魂注入）",
+                            style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f),
                         )
-                        if (thin) {
-                            Icon(
-                                Icons.Filled.Warning,
-                                "缺少角色设定",
-                                tint = cs.error,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                        TextButton(onClick = { personaOpen = !personaOpen }) {
-                            Text(if (personaOpen) "收起" else "查看")
+                        if (defaultSoul.isNotBlank()) {
+                            TextButton(
+                                onClick = { soul = defaultSoul },
+                                enabled = soul != defaultSoul,
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("恢复默认灵魂", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
-
-                    if (thin) {
-                        Text(
-                            "这张卡的「角色设定 / 描述」是空的。角色的深度主要由它决定——" +
-                                "只填下面的职责，出来的仍然是个浅角色。" +
-                                "请先去「设置 → 人格」补上，再回来。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.error,
-                        )
-                    } else {
-                        Text(
-                            "来自「设置 → 人格」的角色设定与描述。改它请去人格页。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
-                        )
-                    }
-
-                    if (personaOpen && persona != null) {
-                        HorizontalDivider()
-                        LabelledText("角色设定", persona.roleSetting.ifBlank { "（空）" })
-                        LabelledText("描述", persona.description.ifBlank { "（空）" })
-                        LabelledText("表达约束", persona.chatSetting.ifBlank { "（空）" })
-                    }
+                    OutlinedTextField(
+                        value = soul,
+                        onValueChange = { soul = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 4,
+                    )
+                    OutlinedTextField(
+                        value = opening,
+                        onValueChange = { opening = it },
+                        label = { Text("开场白") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                    )
+                    OutlinedTextField(
+                        value = chatSetting,
+                        onValueChange = { chatSetting = it },
+                        label = { Text("聊天设定") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                    )
+                    // 角色类型已统一到下方「模型与角色类型」分组（RoleTypeSection），
+                    // 全页只有这一处入口；这里不再放第二套标签 chips。
                 }
             }
 
-            // ══ 分组 2：模型与类型 ══
-            SectionLabel("模型与类型")
+            // ══ 分组 2：模型与角色类型 ══
+            SectionLabel("模型与角色类型")
 
             // 模型：用整行可点的行而不是按钮，避免「像输入框」的错视 + 弹层对不齐
             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
@@ -336,37 +484,17 @@ fun RoleEditScreen(
             }
 
             if (!isHost) {
-                Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
-                    Column(Modifier.padding(14.dp)) {
-                        Text("角色类型", style = MaterialTheme.typography.bodyMedium)
-                        Row(
-                            Modifier.fillMaxWidth().padding(top = 8.dp).selectableGroup(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            // #190：分工扩到四档（原来只有专家/评审，缺「谁执行」与「谁规划」）
-                            RoleKind.selectable.forEach { k ->
-                                FilterChip(
-                                    selected = kind == k,
-                                    onClick = { kind = k },
-                                    label = { Text(k.label) },
-                                )
-                            }
-                        }
-                        Text(
-                            when (kind) {
-                                RoleKind.CRITIC -> "评审：专职挑毛病、验收产出。系统不会给它改文件/操作设备的工具，" +
-                                    "它只能读和判 —— 这样验收才不会被它自己改掉。"
-                                RoleKind.PLANNER -> "规划：拆解目标、定验收标准、给方案，不动手产出。"
-                                RoleKind.EXECUTOR -> "执行：真正动手的活。会被下发文件、终端、网络、设备操作等工具，" +
-                                    "可以调工具真的把事做完。"
-                                else -> "专家：按职责产出具体内容，可查证资料。"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
-                }
+                // 🔴 2026-11-07：全页唯一的「角色类型」入口。
+                // 单选切换 + 自定义添加 + 管理；切换时同步内部能力档位（kind），
+                // 用户不再面对两套互相打架的「类型 / 标签」。
+                RoleTypeSection(
+                    ctx = ctx,
+                    selected = selectedType,
+                    onSelect = { t ->
+                        selectedType = t.name
+                        kind = t.kind
+                    },
+                )
             }
 
             // ══ 分组 3：职责（决定角色深度的主战场）══
@@ -395,16 +523,6 @@ fun RoleEditScreen(
                 label = { Text("技能标签（自由描述）") },
                 placeholder = { Text("例：数据分析、检索、写作") },
                 supportingText = { Text("只是几句描述，不产生约束力。真正的手艺请在下方勾选技能库。") },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            // #215：角色类型标签 —— 参考灵魂注入的标签功能，可添加、带内容。
-            // 不限于 RoleKind 那 5 个固定枚举，用户可自由定义「这个角色是什么类型」。
-            OutlinedTextField(
-                value = tags,
-                onValueChange = { tags = it },
-                label = { Text("角色类型标签（可自定义）") },
-                placeholder = { Text("例：前端、视觉、文案、验收、数据") },
-                supportingText = { Text("顿号/逗号分隔。会作为身份标记注入系统提示词，角色据此自我定位。") },
                 modifier = Modifier.fillMaxWidth(),
             )
 

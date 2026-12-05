@@ -7,6 +7,8 @@ import android.os.Environment
 import android.util.Log
 import java.io.File
 import java.nio.file.Files
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 
 /**
  * Owns the embedded Termux environment snapshot: first-launch extraction into
@@ -202,6 +204,118 @@ class EngineManager(private val context: Context, private val pickToken: String?
     return ok
   }
 
+  // ── issue #25：快照残留「隔离 + 跳过继续启动」的一次性自愈 ──────────────────────
+
+  /** 只有这三类「删不动/搬不动」才值得隔离；其余异常一律走原失败终态。 */
+  private fun selfHealableResidueCode(t: Throwable): String? {
+    var cur: Throwable? = t
+    repeat(16) {
+      val c = cur ?: return@repeat
+      if (c is SnapshotFsException && (
+          c.code == CODE_DELETE_RESIDUE || c.code == CODE_FOREIGN_OWNER || c.code == CODE_MOVE_BLOCKED
+        )) return c.code
+      cur = c.cause
+    }
+    return null
+  }
+
+  /**
+   * 只在**交换尚未开始**时自愈：标记缺位或 STAGED ⇒ live 尚未被搬走，隔离 previous 安全；
+   * 若已进入 SWAPPING/SWAPPED，则可能有条目已被搬进 previous，隔离会丢用户数据——那种情形
+   * 必须留给事务自己的 [SnapshotTransaction.rollback]。
+   */
+  private fun residueSelfHealSafePhase(filesDir: File): Boolean {
+    val marker = try { SnapshotTransaction.readMarker(filesDir) } catch (_: Throwable) { null }
+    return marker == null || marker.phase == SnapshotTransaction.Phase.STAGED ||
+      marker.phase == SnapshotTransaction.Phase.UNKNOWN
+  }
+
+  /** 冷却/上限：24 小时内最多 1 次，且累计最多 3 次。 */
+  private fun residueSelfHealPermitted(): Boolean {
+    val prefs = try {
+      context.getSharedPreferences("dsh_snapshot_residue_selfheal", Context.MODE_PRIVATE)
+    } catch (_: Throwable) {
+      return false
+    }
+    val now = System.currentTimeMillis()
+    val last = prefs.getLong("last_at", 0L)
+    val total = prefs.getInt("total", 0)
+    return now - last >= 24L * 60L * 60L * 1000L && total < 3
+  }
+
+  private fun recordResidueSelfHeal(code: String, quarantined: String) {
+    try {
+      val prefs = context.getSharedPreferences("dsh_snapshot_residue_selfheal", Context.MODE_PRIVATE)
+      val now = System.currentTimeMillis()
+      prefs.edit()
+        .putLong("last_at", now)
+        .putInt("total", prefs.getInt("total", 0) + 1)
+        .putString("last_code", code)
+        .putString("last_quarantined", quarantined)
+        .apply()
+    } catch (_: Throwable) {
+    }
+  }
+
+  /**
+   * 把 `.snapshot-previous` 改名隔离为 `.snapshot-previous.quarantine-<ts>`（父目录属本应用，
+   * rename 不需要删子项，因此对 root:root 残留也通常可行）。改名彻底失败时退化为容错删除；
+   * 两者都失败则返回 null ⇒ 调用方回落原失败终态。只碰事务自己的 previous 目录，不动 files/
+   * 下的会话库/配置等用户数据。
+   */
+  private fun quarantinePreviousSnapshot(filesDir: File): String? {
+    val previous = SnapshotTransaction.previousRoot(filesDir)
+    if (!SnapshotFs.exists(previous)) return null
+    val target = File(
+      filesDir,
+      SnapshotTransaction.PREVIOUS_NAME + ".quarantine-" + System.currentTimeMillis() +
+        "-" + java.util.UUID.randomUUID().toString().take(8),
+    )
+    val renamed = try {
+      java.nio.file.Files.move(previous.toPath(), target.toPath())
+      true
+    } catch (_: Throwable) {
+      try { previous.renameTo(target) } catch (_: Throwable) { false }
+    }
+    if (renamed) return target.name
+    val failures = ArrayList<String>()
+    SnapshotFs.deletePath(previous) { f, ex -> failures += f.name + "(" + ex.javaClass.simpleName + ")" }
+    return if (!SnapshotFs.exists(previous)) {
+      "deleted:" + previous.name + (if (failures.isEmpty()) "" else " partial=" + failures.take(3).joinToString(","))
+    } else null
+  }
+
+  /**
+   * 尝试隔离残留并重置事务标记；成功返回 true（调用方会**只重试一次** swap 后继续本次启动）。
+   * 失败时如实写 boot-fail.log/SnapshotRecoveryNotice，返回 false 让原失败终态接手。
+   */
+  private fun trySelfHealSnapshotResidue(t: Throwable, filesDir: File): Boolean {
+    val code = selfHealableResidueCode(t) ?: return false
+    if (!residueSelfHealSafePhase(filesDir)) return false
+    if (!residueSelfHealPermitted()) {
+      lastResidueSelfHealExhausted = true
+      val notice = SnapshotRecoveryNotice.forResidueSelfHealExhausted(code)
+      lastResidueSelfHealNotice = notice.code + " " + notice.hint
+      runCatching { LogCollector.writeBootFail(context, notice.code, notice.hint, t) }
+      return false
+    }
+    val quarantined = quarantinePreviousSnapshot(filesDir) ?: return false
+    val notice = SnapshotRecoveryNotice.forResidueQuarantine(code, quarantined)
+    lastResidueSelfHealNotice = notice.code + " " + notice.hint
+    recordResidueSelfHeal(code, quarantined)
+    runCatching { SnapshotTransaction.clearMarker(filesDir) }
+    runCatching { SnapshotRecoveryNotice.markResidueSelfHeal(filesDir, code, quarantined) }
+    runCatching {
+      LogCollector.writeBootFail(
+        context, notice.code,
+        "原失败码=" + code + "；" + notice.hint + "；" +
+          ((t as? SnapshotFsException)?.diagnosticLine() ?: ""),
+      )
+    }
+    LogCollector.log(TAG, "snapshot residue self-healed: code=" + code + " quarantined=" + quarantined)
+    return true
+  }
+
   /**
    * 刷新主体。抽出来只为在**单点**包一层成败记账（上面那个包装），
    * 否则六处 `return false` 各写一次记账必然漏。
@@ -211,6 +325,9 @@ class EngineManager(private val context: Context, private val pickToken: String?
     onStage: (String) -> Unit = {},
   ): Boolean {
     val filesDir = context.filesDir
+    // issue #25：每次刷新重新计账，避免上一次自愈状态被下一次普通失败误读。
+    lastResidueSelfHealNotice = null
+    lastResidueSelfHealExhausted = false
     if (!beginSnapshotTransaction()) {
       // P1（定位报告 §2.5）：**口径纠正**。旧实现把「别人正在做」记成自己的失败
       // （挂 IllegalStateException 到 lastRefreshFailure），而同一堵墙上的另两处早已是对的：
@@ -333,7 +450,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
         filesDir,
         SnapshotTransaction.Marker(SnapshotTransaction.Phase.STAGED, fingerprint, startedAt),
       )
-      val swapNotes = SnapshotTransaction.swap(
+      fun swapOnce(): List<String> = SnapshotTransaction.swap(
         filesDir = filesDir,
         stagedRoot = stage,
         usrDir = usrDir,
@@ -345,6 +462,15 @@ class EngineManager(private val context: Context, private val pickToken: String?
         english = UiText.isEnglish(context),
         spaceCheck = { required -> insufficientSpaceReason(filesDir, required) },
       )
+      // issue #25：`.snapshot-previous` 残留非应用属主条目曾让每次启动都撞在同一堵墙上。
+      // 这里做**单次、可审计**的自愈：隔离该目录后只重试一次交换；二次失败仍走原 catch 回滚。
+      val swapNotes = try {
+        swapOnce()
+      } catch (t: Throwable) {
+        if (!trySelfHealSnapshotResidue(t, filesDir)) throw t
+        Log.w(TAG, "snapshot swap retried once after residue self-heal")
+        swapOnce()
+      }
       // #214：profiles 合并期间的工厂语义纠正逐条留档（升级现场可追溯，不只依赖 UI 文案）。
       for (note in swapNotes) LogCollector.log(TAG, "profile patch reconciled during swap: " + note)
       // Commit point: the fingerprint is durable only after the swap completed.
@@ -364,6 +490,20 @@ class EngineManager(private val context: Context, private val pickToken: String?
       // issue #271 ④：把**失败归类**（错误码）挂出来，供 boot 侧给「可直接照做」的文案，
       // 而不是让用户看到一句无指向的「运行时更新失败」+ 90s 超时。
       lastRefreshFailureCode = (t as? SnapshotFsException)?.code ?: "snapshot-refresh-failed"
+      // 🔴 2026-10-30 真机复盘（设备日志实证：一整天 0 次 `snapshot refreshed`、5 次
+      // `snapshot-refresh-failed`，而 boot-fail.log 按 BOOT_FAIL_MAX_BYTES 有界轮转后
+      // **真因那几行已被挤出**，只剩后来的 deferred 行）——排障者拿到诊断包却看不到失败原因。
+      // 因此真因必须同时进 **dsh-day.log**（LogCollector，诊断包完整携带、不做紧轮转）：
+      // 一行带错误码 + 异常类 + 消息 + 前三帧，`grep snapshot refresh FAILED` 直接定因。
+      // 注意：这行是**诊断**，任何异常都不得影响回滚路径本身。
+      runCatching {
+        LogCollector.log(
+          TAG,
+          "snapshot refresh FAILED code=" + lastRefreshFailureCode +
+            " cause=" + t.javaClass.name + ": " + (t.message ?: "无消息") +
+            " frames=" + t.stackTrace.take(3).joinToString(" <- ") { it.toString() },
+        )
+      }
       try {
         val marker = SnapshotTransaction.readMarker(filesDir)
         if (marker != null) {
@@ -403,6 +543,22 @@ class EngineManager(private val context: Context, private val pickToken: String?
    */
   @Volatile
   var lastRefreshFailureCode: String? = null
+
+  /**
+   * issue #25：最近一次「快照残留已隔离并跳过」的可审计上报串（null = 本次没发生自愈）。
+   * 供 boot-fail.log 与诊断面消费；写盘动作在自愈当拍完成，不依赖调用方。
+   */
+  @Volatile
+  var lastResidueSelfHealNotice: String? = null
+    private set
+
+  /**
+   * issue #25：本次刷新失败是否因为「残留自愈次数/冷却已耗尽」而回落原失败终态。
+   * EngineStartFlow 据此给明确文案（超限 ≠ 普通刷新失败）。
+   */
+  @Volatile
+  var lastResidueSelfHealExhausted: Boolean = false
+    private set
 
   /**
    * 上一次 [refreshSnapshot] 的 false 是不是**被让行**（另一条快照事务在飞）而不是失败（0.14.8 P1）。
@@ -588,6 +744,22 @@ class EngineManager(private val context: Context, private val pickToken: String?
       endSnapshotTransaction()
     }
   }
+
+  /**
+   * 快照刷新是否在飞（companion 级 CAS 的只读出口）。
+   *
+   * 为什么需要这个出口：`beginSnapshotTransaction()` 在**解压的整整一段**里都不落 journal
+   * （marker 直到解压完成后的 STAGED 相位才写盘，见 [refreshSnapshotInternal]）。于是
+   * 「刷新在飞」有约 45-60s 的窗口期，其间 `SnapshotTransaction.readMarker() == null`，
+   * 但世代所有权已被刷新流占着。启动流的让行判据若只看 journal，会把这整段误判成
+   * 「所有权被上一次流的收尾占用，毫秒级」，3 秒预算必然烧穿——2026-10-30 诊断包
+   * （dsh-diag-20261030-025158.zip）boot-fail.log 实证 4 条
+   * `engine-start-deferred-no-transaction-timeout`（transaction=absent），每一次都是
+   * 一次被静默丢弃的启动按压。本函数让「刷新在飞」成为可直读判据，消费方见
+   * [EngineStartFlow.deferEngineStartWhileSnapshotTransactionBusy] 与
+   * [decideNoTransactionRetry] 的 refreshInFlight 参数。
+   */
+  fun snapshotRefreshInFlight(): Boolean = snapshotRefreshing.get()
 
   private fun beginSnapshotTransaction(): Boolean = synchronized(EngineManager.transactionStateLock) {
     SnapshotTransaction.canBeginFactoryTransaction(snapshotRefreshing.get(), onlineUpdateActive.get()) &&
@@ -1273,6 +1445,195 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /**
+   * #DSH-BASH（2026-10-30 真机事故）：自愈 `usr/bin/bash` 被覆盖成 ET_EXEC 的事故。
+   *
+   * **故障链**（设备实证 `"...libbash.so" has unexpected e_type: 2` + exit 1）：
+   * shell-termux 的 bashPath = `<files>/usr/bin/bash`（快照内 profile patch 钉的），
+   * 快照在这里铺的是一份 PIE bash（e_type=3）；`TerminalEnvironment.linkNativeLibs`
+   * 却无条件把 `libbash.so`（e_type=2 ET_EXEC）链到**同一路径**。引擎 env 钉了
+   * `TERMUX_EXEC__SYSTEM_LINKER_EXEC__MODE=force`（execve 一律改写走 linker64），
+   * linker64 拒收 ET_EXEC ⇒ bash 工具恒坏 ⇒「能启动但是不能用，问题在插件上」。
+   *
+   * **为什么在引擎侧自愈**：终端侧建链在 app 进程初始化里跑，时序上可能晚于快照解压
+   * （每次 app 进程起来都可能再覆盖一次）；且已中招的设备快照指纹仍 fresh、
+   * 不会重解压（`if (snapshotFresh()) return true` 早退）。本函数每次引擎启动前跑
+   * 一次（幂等），与 [applyRuntimePatches] 同一模式：树健康时纯 no-op。
+   *
+   * **修法**：`usr/bin/bash` 不是「实体 PIE ELF」时，从随包 `snapshot.tar.xz` 流式
+   * 提取同名成员（tar 第 3 个成员，解压代价近乎为零）原子覆盖；顺带清掉 busybox
+   * applet 链（指向 libbusybox.so / busybox 的符号链接）——引擎 PATH 是 usr/bin 在前，
+   * 这些链会把 /system/bin 的 toybox（PIE）阴影成 ET_EXEC，glob/grep/ls/sed 与 bash
+   * 同族全废。终端侧同源修复（不再铺这些链）见 TerminalEnvironment 两处跳过逻辑。
+   */
+  /**
+   * 前台自愈入口（2026-10-30 用户诉状「每次使用到插件，运行时又会复现 bug」）。
+   *
+   * 引擎启动 prelude 已经调过 [healSnapshotShell]，但**运行时**还有两条路会重新把它弄坏：
+   *   · 终端侧 `TerminalEnvironment.linkNativeLibs / createBusyboxSymlinks` 在 app 进程里跑，
+   *     时序可能晚于引擎启动（打开终端、插件触发 shell、工具拉起进程都会走到）；
+   *   · 插件侧任何一次重新装配运行时树（撤销保存点、插件装/卸）都可能把 usr/bin 写回旧形态。
+   *
+   * 因此把同一套幂等自愈再挂到**回前台**：树健康时是纯 no-op（一次 bash 头 20 字节读 + 30 个
+   * applet 链接判定），中招时无需重启引擎即可自愈。调用方必须放在后台线程（有文件 IO，
+   * bash 真坏时要流式解 xz）。
+   */
+  fun healShellEnvironmentOnForeground() {
+    rescueTerminalRootfs()
+    healSnapshotShell()
+  }
+
+  /**
+   * 内置 Ubuntu rootfs 抢救（2026-10-30「终端环境坏了」）。
+   *
+   * 历史版本的 `SnapshotTransaction.swap` 对 `usr` 做整棵替换，会把终端 rootfs 所在的
+   * `usr/var` 连同旧 usr 一起搬进 `.snapshot-previous/usr`，而 `finish()` 随后**删掉** previous
+   * ——已中招设备上 rootfs 就没了（包管理页「未就绪 / 未知发行版」）。
+   *
+   * 本函数覆盖**还来得及救**的两种残局（事务失败留下 previous/stage、或 finish 尚未清场）：
+   * 若 live 缺 rootfs 而残渣里有，原样搬回。搬不动只记日志，绝不阻塞启动。
+   * 已彻底删除的设备救不回来，只能走终端页重装——所以同一版本里 [SnapshotTransaction.swap]
+   * 的保留逻辑（`carryLiveOnlyTopLevel`）才是根治。
+   */
+  private fun rescueTerminalRootfs() {
+    try {
+      val rel = "lib/proot-distro/installed-rootfs/ubuntu"
+      val liveVar = File(usrDir, "var")
+      if (File(liveVar, rel).isDirectory) return
+      val candidates = listOf(
+        File(SnapshotTransaction.previousRoot(context.filesDir), "usr/var"),
+        File(SnapshotTransaction.stageRoot(context.filesDir), "usr/var"),
+      )
+      for (candidate in candidates) {
+        if (!File(candidate, rel).isDirectory) continue
+        val moved = runCatching {
+          if (!liveVar.exists()) {
+            SnapshotFs.move(candidate, liveVar)
+          } else {
+            val target = File(liveVar, "lib/proot-distro")
+            target.parentFile?.mkdirs()
+            SnapshotFs.move(File(candidate, "lib/proot-distro"), target)
+          }
+          File(liveVar, rel).isDirectory
+        }.getOrElse { e ->
+          Log.w(TAG, "rescue-terminal-rootfs: 从 ${candidate.absolutePath} 搬回失败", e)
+          false
+        }
+        if (moved) {
+          LogCollector.log(TAG, "rescue-terminal-rootfs: 终端 rootfs 已从 " + candidate.absolutePath + " 救回")
+          return
+        }
+      }
+    } catch (t: Throwable) {
+      Log.w(TAG, "rescue-terminal-rootfs failed (non-fatal)", t)
+    }
+  }
+
+  private fun healSnapshotShell() {
+    try {
+      val bash = File(usrDir, "bin/bash")
+      if (!isPieExecutableFile(bash)) {
+        val restored = restoreSnapshotMember("usr/bin/bash", bash)
+        if (restored) {
+          LogCollector.log(TAG, "heal-snapshot-shell: usr/bin/bash 非 PIE 形态（被原生库链接覆盖），已从随包快照恢复 PIE bash")
+        } else {
+          LogCollector.log(TAG, "heal-snapshot-shell: usr/bin/bash 非 PIE 形态且恢复失败，bash 工具可能不可用")
+        }
+      }
+      // busybox applet 链清理：快照 usr/bin 只发 bash/node/pnpm 三个实体文件，
+      // 任何 applet 符号链接都是终端侧铺的；清掉让 PATH 落回 /system/bin toybox（PIE）。
+      var cleaned = 0
+      for (name in BUSYBOX_APPLET_NAMES) {
+        val f = File(usrDir, "bin/$name")
+        if (!Files.isSymbolicLink(f.toPath())) continue
+        val target = runCatching {
+          Files.readSymbolicLink(f.toPath()).fileName?.toString()
+        }.getOrNull() ?: continue
+        if (target == "busybox" || target.endsWith("libbusybox.so")) {
+          if (runCatching { Files.deleteIfExists(f.toPath()) }.isSuccess) cleaned++
+        }
+      }
+      if (cleaned > 0) {
+        LogCollector.log(TAG, "heal-snapshot-shell: 清理 $cleaned 个 busybox applet 链（PATH 落回 /system/bin toybox）")
+      }
+    } catch (t: Throwable) {
+      Log.w(TAG, "heal-snapshot-shell failed (non-fatal)", t)
+    }
+  }
+
+  /**
+   * 实体 PIE ELF（e_type=3 ET_DYN）判定：符号链接 / 缺失 / 非 ELF / ET_EXEC 一律 false。
+   * 与 dlopen 无关——这是 execve 语义下的判据（linker64 只收 ET_DYN）。
+   */
+  private fun isPieExecutableFile(f: File): Boolean {
+    if (Files.isSymbolicLink(f.toPath())) return false
+    if (!f.isFile) return false
+    return try {
+      f.inputStream().use { inp ->
+        val head = ByteArray(20)
+        var read = 0
+        while (read < head.size) {
+          val n = inp.read(head, read, head.size - read)
+          if (n < 0) break
+          read += n
+        }
+        read >= 20 &&
+          head[0] == 0x7f.toByte() && head[1] == 'E'.code.toByte() &&
+          head[2] == 'L'.code.toByte() && head[3] == 'F'.code.toByte() &&
+          head[4] == 2.toByte() && // EI_CLASS = ELFCLASS64
+          (head[16].toInt() and 0xff) == 3 && (head[17].toInt() and 0xff) == 0 // e_type = ET_DYN
+      }
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  /**
+   * 从随包 snapshot.tar.xz 流式提取单个成员到 [target]（原子写：先 .heal.tmp 再 rename）。
+   * 成员不存在 / 解压失败返回 false。调用方负责判据（本函数不校验内容形态）。
+   */
+  private fun restoreSnapshotMember(member: String, target: File): Boolean {
+    return try {
+      context.assets.open(BUNDLED_SNAPSHOT_ASSET).use { input ->
+        XZCompressorInputStream(input).use { xz ->
+          TarArchiveInputStream(xz).use { tar ->
+            var entry = tar.nextEntry
+            while (entry != null) {
+              if (entry.name == member && !entry.isDirectory) {
+                target.parentFile?.mkdirs()
+                val tmp = File(target.parentFile, target.name + ".heal.tmp")
+                tmp.outputStream().use { out ->
+                  val buf = ByteArray(64 * 1024)
+                  var n = tar.read(buf)
+                  while (n >= 0) {
+                    out.write(buf, 0, n)
+                    n = tar.read(buf)
+                  }
+                }
+                tmp.setReadable(true, true)
+                tmp.setWritable(true, true)
+                tmp.setExecutable(true, true)
+                if (!tmp.renameTo(target)) {
+                  Files.deleteIfExists(target.toPath())
+                  if (!tmp.renameTo(target)) {
+                    target.writeBytes(tmp.readBytes())
+                    SnapshotFs.deletePath(tmp)
+                  }
+                }
+                return true
+              }
+              entry = tar.nextEntry
+            }
+          }
+        }
+      }
+      false
+    } catch (t: Throwable) {
+      Log.w(TAG, "restoreSnapshotMember($member) failed", t)
+      false
+    }
+  }
+
+  /**
    * read_image 的 sharp 补 wasm 构建（#481，用户实测「read_image 仍不可用」）。
    *
    * **故障**：`sharp` 0.35.5 在快照里只带了 `@img/sharp-linux-arm64` /
@@ -1678,6 +2039,16 @@ class EngineManager(private val context: Context, private val pickToken: String?
       }
       // 0.14.0 #214：退役行 disabled 残留自愈（前置于引擎读 profile；幂等一次性，见函数注释）。
       preludeProbe.step("repair-profile-patch") { repairProfilePatch() }
+      // rc.5 启动链自愈：老设备残留的 shell/permission/pluginManager disabled:true
+      // 必须先于引擎读 profile 清掉，否则 gateway 永远拿不到 permissionPresets/catalog。
+      preludeProbe.step("repair-must-enable-plugins") { repairMustEnablePluginRows() }
+      // #DSH-BASH：快照 PIE bash 自愈。终端侧原生库链接会把 usr/bin/bash 覆盖成
+      // ET_EXEC 符号链接（libbash.so），引擎 TERMUX_EXEC force 下 linker64 拒收
+      // ⇒ bash 工具恒报 "unexpected e_type: 2"。幂等，每次启动前跑；异常内部消化。
+      preludeProbe.step("heal-snapshot-shell") { healSnapshotShell() }
+      // 2026-10-30「终端环境坏了」：历史版本换树时把 `usr/var`（终端 rootfs）搬进 previous。
+      // 残渣还在就搬回来（省掉用户重下 200MB + 已装包全丢）；根治在 swap 的保留逻辑。
+      preludeProbe.step("rescue-terminal-rootfs") { rescueTerminalRootfs() }
       // 0.13.1 W3/W4：共享目录 README 每次启动刷新（此前只在迁移路径调用，正常启动不落盘）。
       // 注意：本行**只覆盖「引擎真的启动」这一条路径**——startEngine 有两个早退会整段跳过它
       // （快照刷新中 / 引擎已在跑）。故 provisionPublicRepo 另由 MainActivity 的 onCreate/onResume
@@ -1708,6 +2079,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
       // Nothing sends requests until its current-generation token URL publishes the bound port.
       try { Thread.sleep(200) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
       if (!started.isAlive) {
+        observeExit(started)
         engineProcess = null
         EngineEndpoint.invalidate()
         lastStartRefusal = "引擎进程在监听前退出，请查看本轮 engine.log"
@@ -1817,19 +2189,67 @@ class EngineManager(private val context: Context, private val pickToken: String?
         b.redirectErrorStream(true)
         b.redirectOutput(log)
       }
+    var spawnMode = "exec"
     val process = try {
       build(args.toList()).start()
     } catch (e: java.io.IOException) {
-      if (e.message?.contains("Permission denied") != true) throw e
+      if (e.message?.contains("Permission denied") != true) {
+        recordSpawnDiagnostic(args, env, -1L, "exec-failed", e)
+        throw e
+      }
       Log.w(TAG, "direct exec denied, falling back to linker64: " + e.message)
-      build(listOf("/system/bin/linker64") + args.toList()).start()
+      spawnMode = "linker64"
+      try {
+        build(listOf("/system/bin/linker64") + args.toList()).start()
+      } catch (e2: Throwable) {
+        recordSpawnDiagnostic(args, env, -1L, "linker64-failed", e2)
+        throw e2
+      }
     }
+    recordSpawnDiagnostic(args, env, enginePidOf(process), spawnMode, null)
     if (!log.isFile) {
+      recordSpawnDiagnostic(args, env, enginePidOf(process), spawnMode + "-no-log", null)
       runCatching { process.destroyForcibly() }
       throw java.io.IOException("engine spawn did not create a fresh engine.log")
     }
     startEngineRssSampler(process)
     return process
+  }
+
+  /**
+   * issue #25：把一次 spawn 的**完整现场**写进进程级 [EngineManager.lastSpawnDiagnostic]。
+   *
+   * 为什么必须是进程级而非 engineProcess 实例字段：句柄在死亡观测点被置空（见
+   * [engineProcessAlive] / [probeAvailability]），而 boot-fail.log 是在那之后才写的；
+   * 若取证挂在句柄上，失败时恰好读不到。argv 全量拼接（含 `--expose-internals` / port /
+   * `--no-open`），只过 [EngineAuth.redact] 去掉令牌，API Key 等敏感 env 一律不写值。
+   */
+  private fun recordSpawnDiagnostic(
+    args: Array<String>,
+    env: Map<String, String>,
+    pid: Long,
+    mode: String,
+    failure: Throwable?,
+  ) {
+    try {
+      val argv = args.joinToString(" ") { if (it.any { c -> c.isWhitespace() }) "\"$it\"" else it }
+      val sb = StringBuilder()
+        .append("argv=").append(argv)
+        .append(" cwd=").append(workspaceRootDir()?.absolutePath ?: "unavailable")
+        .append(" pid=").append(pid)
+        .append(" spawn=").append(mode)
+        .append(" NODE_OPTIONS=").append(env["NODE_OPTIONS"] ?: "-")
+        .append(" UV_THREADPOOL_SIZE=").append(env["UV_THREADPOOL_SIZE"] ?: "-")
+      if (failure != null) {
+        sb.append(" spawnError=").append(failure.javaClass.simpleName)
+          .append(':').append((failure.message ?: "-").take(200))
+      }
+      EngineManager.lastSpawnDiagnostic = EngineAuth.redact(
+        sb.toString().replace('\n', ' ').replace('\r', ' '),
+      )
+    } catch (_: Throwable) {
+      // 取证本身绝不能影响 spawn。
+    }
   }
 
   /**
@@ -1986,6 +2406,78 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /**
+   * 观测并记住一个已死句柄的退出码（issue #25）。句柄在 [probeAvailability] /
+   * [engineProcessAlive] / [killExistingEngine] 里被置空，必须在那**之前**取一次
+   * `exitValue()`，否则 boot-fail.log 再也拿不到 exit/signal。失败静默。
+   */
+  private fun observeExit(held: Process?) {
+    if (held == null || held.isAlive) return
+    val code = try { held.exitValue() } catch (_: Throwable) { return }
+    if (code >= 0) EngineManager.lastObservedExit = code
+  }
+
+  /**
+   * issue #25：**无条件**可读的引擎子进程取证串，供 boot-fail.log / info.txt 使用。
+   *
+   * 即使 `engineProcess` 已被置空、engine.log 为 0 字节，也保证返回
+   * `argv=` / `exit=` / `signal=` / `engineLogTail=` 四个字段：
+   *  - argv/spawn/cwd/pid/NODE_OPTIONS/UV_THREADPOOL_SIZE 来自进程级 [EngineManager.lastSpawnDiagnostic]；
+   *  - exit 优先取当前句柄，句柄已空则取 [EngineManager.lastObservedExit]；
+   *  - `exit > 128` 时按 shell 约定追加 `signal=<exit-128>`（SIGKILL=9 ⇒ exit=137 ⇒ signal=9）；
+   *  - engine.log 的字节数与**尾部摘要**（stderr 已由 redirectErrorStream(true) 合并进来）。
+   */
+  fun engineProcessDiagnostic(): String {
+    val sb = StringBuilder(EngineManager.lastSpawnDiagnostic)
+    var exit: Int? = null
+    val held = engineProcess
+    if (held != null && !held.isAlive) {
+      exit = try { held.exitValue() } catch (_: Throwable) { null }
+    }
+    if (exit == null) {
+      val observed = EngineManager.lastObservedExit
+      if (observed >= 0) exit = observed
+    }
+    if (exit != null) {
+      sb.append(" exit=").append(exit)
+      if (exit > 128) sb.append(" signal=").append(exit - 128)
+      else sb.append(" signal=none")
+    } else {
+      sb.append(" exit=unknown signal=none")
+    }
+    val log = File(context.filesDir, "engine.log")
+    sb.append(" engineLogBytes=").append(if (log.isFile) log.length() else -1L)
+    sb.append(" engineLogTail=").append(engineLogTail(log))
+    return EngineAuth.redact(sb.toString().replace('\n', ' ').replace('\r', ' '))
+  }
+
+  /** engine.log 尾部有界摘要（最多 4KB / 6 行非空），供 boot-fail.log 的单行字段使用。 */
+  private fun engineLogTail(log: File): String {
+    if (!log.isFile) return "none"
+    return try {
+      val len = log.length()
+      if (len <= 0L) return "empty"
+      val take = minOf(len, 4096L).toInt()
+      val raf = java.io.RandomAccessFile(log, "r")
+      val tail = try {
+        raf.seek(len - take)
+        val bytes = ByteArray(take)
+        val read = raf.read(bytes)
+        String(bytes, 0, maxOf(read, 0), Charsets.UTF_8)
+      } finally {
+        runCatching { raf.close() }
+      }
+      val lines = tail.lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .toList()
+        .takeLast(6)
+      if (lines.isEmpty()) "none" else EngineAuth.redact(lines.joinToString(" | ")).take(1024)
+    } catch (_: Throwable) {
+      "unreadable"
+    }
+  }
+
+  /**
    * 0.13.1 W3：失败诊断镜像（best-effort，绝不抛出）。把 engine.log 全世代 + 退出码 +
    * 环境/设备信息 + 最近 logcat 写入共享目录 Documents/dshdata/diagnostics/<时间戳>-<原因>/，
    * 用户用文件管理器即可直接复制去反馈（此前全在私有目录，失败时外界拿不到任何现场）。
@@ -2031,10 +2523,12 @@ class EngineManager(private val context: Context, private val pickToken: String?
       } catch (_: Throwable) {
       }
       try {
-        val p = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "400").redirectErrorStream(true).start()
+        // issue #25：-t 3000 取尾部窗口（原 -t 400 常早于失败时刻），不限 --pid 以带上
+        // 系统级 SIGTRAP 行；用 tail 版有界读，避免头部保留把最新行截掉。
+        val p = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "3000").redirectErrorStream(true).start()
         // 0.13.8 #173：有界读（原 readBytes 无 waitFor，会冻结看门狗调度线程）
         // #211.1：三态结果——超时态写形态标记（不再把已读部分/超时混成同一形态）。
-        val out = ProcIo.readBounded(p, 10)
+        val out = ProcIo.readBoundedTail(p, 10)
         val body = out.textWithMarkers()
         if (body.isNotEmpty()) File(dir, "logcat-recent.txt").writeText(EngineAuth.redact(body))
       } catch (_: Throwable) {
@@ -2070,6 +2564,9 @@ class EngineManager(private val context: Context, private val pickToken: String?
     sb.append("snapshot_bundled_sha: ").append(bundledSnapshotFingerprint.failureCode ?: "valid").append('\n')
     sb.append("snapshot_committed_sha: ").append(liveFingerprint()).append('\n')
     engineExitInfo()?.let { sb.append("engine_exit: ").append(it).append('\n') }
+    // issue #25：info.txt 与 boot-fail.log 用**同一份**取证串（argv/exit/signal/engineLogTail），
+    // 即使 engine.log 0 字节、engineProcess 句柄已置空也能在这里读到。
+    sb.append("engine_process_diagnostic: ").append(engineProcessDiagnostic()).append('\n')
     // task-79（Bug A）：运行时树损坏标记的**读取方**。
     // 为什么必须有人读它：`engine.log` 每次 spawn 被 redirectOutput 截断，所以「我们曾判定树损坏并触发
     // 重抽取」这件事只能落在壳侧标记里；没有读取方的话它就是死账本——事后既无法证明它被写过，
@@ -2224,6 +2721,90 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /**
+   * rc.5 启动链自愈：清产品必须插件条目上的 `disabled: true` 残留。
+   *
+   * 现场：老设备 live patch 里 shell-termux / ui-responsive / permission /
+   * plugin-manager 等行带历史 `disabled: true`；工厂行没有字面 disabled 可供
+   * [FactoryProfilePatch.merge] 纠正，指纹不变时 merge 又不会跑。结果表现为
+   * tool-bash 等待 shell、permissionPresets 服务缺席、tool-plugin-manager 等待
+   * pluginManager、Agent 预设三个模式加载失败。
+   *
+   * 独立幂等标记（不复用退役行标记，否则已经装过本版的设备补不上这次修复）；
+   * 只改 [FactoryProfilePatch.MUST_ENABLE_ENTRY_IDS] 条目自身的停用位，
+   * 写前备份 + 解析校验 id 序列不变；失败不写标记，下次启动重试，不阻塞引擎。
+   */
+  private fun repairMustEnablePluginRows() {
+    val marker = File(
+      context.filesDir,
+      ".profile-patch-must-enable-" + DshBuildStamp.STAMP + "-" + bundledFingerprint(),
+    )
+    if (marker.exists()) return
+    var failed = false
+    var repaired = 0
+    try {
+      val dshDir = File(homeDir, ".dsh")
+      val profilesRoot = File(dshDir, "profiles")
+      // 白名单服务的隔离行（QUARANTINE_MARKER + disabled: true）由 PluginMounts 写在
+      // HOME 层 `home/.dsh/cordis.patch.yml`，不在任何 factory profile 内；只扫 profile
+      // 会漏掉它 ⇒ shell-termux/permission 等被隔离后永远起不来。故把 HOME patch 一并纳入。
+      val homePatch = File(dshDir, "cordis.patch.yml")
+      val targets = ((profilesRoot.listFiles() ?: emptyArray())
+        .sortedBy { it.name }
+        .filter { isFactoryOwnedProfile(it) }
+        .map { File(it, "cordis.patch.yml") }
+        .filter { it.isFile } + listOf(homePatch)
+        ).distinctBy { it.absolutePath }.filter { it.isFile }
+      for (target in targets) {
+        val live = try { target.readText() } catch (_: Throwable) { failed = true; continue }
+        val result = FactoryProfilePatch.repairMustEnableRows(live)
+        if (result.text == live) continue
+        val before = FactoryProfilePatch.blockIds(live)
+        if (FactoryProfilePatch.blockIds(result.text) != before) {
+          Log.w(TAG, "must-enable repair skipped (entry set changed): " + target.absolutePath)
+          failed = true
+          continue
+        }
+        val backup = File(
+          target.parentFile,
+          target.name + ".pre-must-enable-" + HostVersion.name(context) + "-" + java.util.UUID.randomUUID() + ".bak",
+        )
+        try {
+          java.io.FileOutputStream(backup).use { output ->
+            output.write(live.toByteArray(Charsets.UTF_8))
+            output.flush()
+            output.fd.sync()
+          }
+          SnapshotTransaction.writeTextAtomic(target, result.text, "启用产品必须插件") { candidate ->
+            require(FactoryProfilePatch.blockIds(candidate) == before) {
+              "must-enable repair would change unrelated profile entries"
+            }
+          }
+        } catch (t: Throwable) {
+          failed = true
+          Log.w(TAG, "must-enable repair write failed (old profile retained; retried next start): " + target.absolutePath, t)
+          continue
+        }
+        repaired++
+        LogCollector.log(
+          TAG,
+          "profile patch must-enable repaired (" + (target.parentFile?.name ?: "?") + "): " +
+            result.changes.joinToString(" | ") + " ; backup=" + backup.name,
+        )
+      }
+      if (failed) {
+        LogCollector.log(TAG, "profile patch must-enable deferred (partial failure; retried next start)")
+      } else {
+        marker.writeText("repaired=" + repaired + " targets=" + targets.size + " at " + System.currentTimeMillis() + "\n")
+        if (repaired > 0) {
+          LogCollector.log(TAG, "profile patch must-enable: " + repaired + " profile(s) repaired; marker=" + marker.name)
+        }
+      }
+    } catch (t: Throwable) {
+      Log.w(TAG, "profile patch must-enable failed (non-fatal)", t)
+    }
+  }
+
+  /**
    * 旧「单点」写法归一（0.14.2-fx-2）的**启动前置**通道。
    *
    * 为什么不能只挂在 [FactoryProfilePatch.merge]：那条链只在**快照刷新**时跑
@@ -2368,6 +2949,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
   fun probeAvailability(timeoutMs: Int = 1_000): EngineProbe.EngineAvailability {
     val held = engineProcess
     if (held != null && !held.isAlive) {
+      observeExit(held)
       engineProcess = null
       EngineEndpoint.invalidate()
     }
@@ -2404,6 +2986,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
     val held = engineProcess
     if (held != null && held.isAlive) return true
     if (held != null && !held.isAlive) {
+      observeExit(held)
       engineProcess = null
       EngineEndpoint.invalidate()
     }
@@ -2446,6 +3029,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
       }
     }
     if (held != null && !held.isAlive) {
+      observeExit(held)
       engineProcess = null
       EngineEndpoint.invalidate()
     }
@@ -2850,6 +3434,15 @@ description: 手机操控纪律：无障碍语义树优先、ref 语义点击/�
     /** 内嵌快照资产文件名（唯一出处）——摘要预检与解压必须指向**同一份**资产。 */
     private const val BUNDLED_SNAPSHOT_ASSET = "snapshot.tar.xz"
 
+    /** 终端侧 busybox applet 链名单（与 TerminalEnvironment.createBusyboxSymlinks 同源）。
+     *  #DSH-BASH：引擎 PATH 是 usr/bin 在前，这些链会把 /system/bin toybox（PIE）阴影成
+     *  libbusybox.so（ET_EXEC），force hook 下 linker64 拒收 ⇒ 与 bash 同族全废。 */
+    private val BUSYBOX_APPLET_NAMES = listOf(
+      "awk", "ash", "basename", "bzip2", "curl", "cp", "chmod", "cut", "cat", "du", "dd",
+      "find", "grep", "gzip", "hexdump", "head", "id", "lscpu", "mkdir", "realpath", "rm",
+      "sed", "stat", "sh", "tr", "tar", "uname", "xargs", "xz", "xxd"
+    )
+
     /**
      * 解压支的失败码（D-1）：解压本身抛异常时由 [extractSnapshotTo] 记真因与栈；
      * 本条只用于「解压没抛错、但 staged 运行时缺件」这一支——它此前连异常对象都没有。
@@ -2862,6 +3455,21 @@ description: 手机操控纪律：无障碍语义树优先、ref 语义点击/�
     /** Last real start time (epoch ms); the watchdog cooldown-window baseline. */
     @Volatile
     var lastStartAttemptAt: Long = 0
+
+    /**
+     * issue #25：进程级 spawn 取证串（跨 manager 实例、跨 engineProcess 句柄置空仍可读）。
+     * 在 [startWithArgs] 的每条成功/失败分支写入；内容含完整 argv、cwd、pid、启动方式、
+     * NODE_OPTIONS/UV_THREADPOOL_SIZE。只进诊断出口，不回写 engine.log 本体。
+     */
+    @Volatile
+    var lastSpawnDiagnostic: String = "spawn=none argv=none"
+
+    /**
+     * issue #25：最近一次观测到的子进程退出码（-1 = 未观测到）。进程句柄被置空后仍可读，
+     * 供 [engineProcessDiagnostic] 在 `exit > 128 ⇒ signal=exit-128` 判据中使用。
+     */
+    @Volatile
+    var lastObservedExit: Int = -1
 
     /**
      * Process-level shared directory-picker auth token (C1 fix, 2026-08-16):

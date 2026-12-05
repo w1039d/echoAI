@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import com.ai.assistance.quro.IQuroShellService
 import com.ai.assistance.quro.core.privilege.QuroShellQuote
@@ -52,7 +53,30 @@ object QuroShizuku {
             .daemon(false)
             .processNameSuffix("quro_shell")
             .debuggable(false)
-            .version(1)
+            // 🔴 AIDL 一改就必须 +1：Shizuku 按 (component, version) 判断要不要重新部署 user service。
+            // 保持旧版本号会让已在跑的特权进程继续用旧接口，调用新方法直接 TransactionException。
+            // v2：新增后台虚拟屏通道（createDisplay/releaseDisplay/startApp/injectTap/injectKey/injectStroke/topTaskId/topActivity/displayOfTask）。
+            //
+            // 🔴 2026-11-02 修「后台虚拟屏打不开软件」：version 停在 3 太久了。
+            // 自 4057a1609 定下 version(3) 之后，AIDL 被连续大改四次却一次都没 bump：
+            //   1f3007c4f 移植 Mika 后台虚拟屏 / a64fb2f2e 主屏监视 / e43cf8032 完整移植 / 7c4675af9 Extendroid 直出
+            // 结果真机上跑的特权进程还是远古那份（方法表根本对不上），
+            // App 侧 createDisplay / startAppInUser / watchMainScreen 一调就 TransactionException，
+            // 表现出来就是「屏建不出来」「open 永远失败」。
+            // 现 AIDL 共 47 个方法（最大编号 45），统一升到 10，强制 Shizuku 重新部署。
+            // ⚠️ 以后每次动 IQuroShellService.aidl 都必须再 +1。
+            //
+            // v11：QuroShellService.ALLOWED_KEYS 放开 HOME / APP_SWITCH / MENU
+            //      （悬浮窗要能按 Home、切最近任务）。虽然 AIDL 方法签名没变，
+            //      但**特权进程里跑的是旧代码**，白名单不更新的话这几个键会被直接拒掉，
+            //      表现就是「点了 Home 没反应」。所以实现侧的语义变更同样要 bump。
+            // v12：startApp 从「见到主屏就放弃」重写为**接管阶梯**（带到前台 / 挪屏 /
+            //      另起实例 / 接管主屏那份），并新增返回码 10~13；startAppInUser 改为
+            //      按 userId 解析 launch intent（多开应用原来因此永远「打不开」）；
+            //      appCopyUsers 改为 pm list users + userProfiles 合并（国产 ROM 的应用
+            //      分身不在 userProfiles 里）；startView/startShare/restartApp 不再拒绝。
+            //      这些全是**特权进程里的实现变更**，不 bump 就等于没改。
+            .version(12)
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -95,6 +119,39 @@ object QuroShizuku {
 
     /** AIDL 路径是否可用。 */
     val isAidlAvailable: Boolean get() = aidlBound && shellService != null
+
+    /**
+     * 取 AIDL 服务实例；未绑定返回 null。
+     *
+     * 供**后台虚拟屏**等需要多次调用同一特权进程的场景直接持有接口
+     * （虚拟屏的 displays 表、注入、任务查询都要求是同一个服务进程）。
+     * 调用方拿不到时应先 [bindAidlService] 再重试。
+     */
+    fun acquireShellService(): IQuroShellService? = shellService
+
+    /**
+     * 等待 Shizuku AIDL UserService 绑定就绪。
+     * 最多等待 [timeoutMs] 毫秒，返回非 null 即绑定成功，null 即超时。
+     *
+     * 🔴 主线程绝不轮询：`onServiceConnected` 回调通常在主线程派发，
+     * 若在主线程 sleep 等它，回调永远进不来 → 必然等满超时还可能 ANR。
+     * 主线程只做一次即时检查（拿不到就返回 null，让调用方回去走异步重试）。
+     */
+    fun waitForShellService(timeoutMs: Long): IQuroShellService? {
+        shellService?.let { return it }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            Log.w(TAG, "waitForShellService 在主线程调用，跳过轮询（避免阻塞回调和 ANR）")
+            return null
+        }
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            val s = shellService
+            if (s != null) return s
+            // 50ms 粒度：比 100ms 更早发现就绪，整体开销可忽略
+            runCatching { Thread.sleep(50) }
+        }
+        return shellService
+    }
 
     // ════════════════════════════════════════
     // 备选路径：反射 newProcess（v427 方案）

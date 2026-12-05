@@ -21,38 +21,54 @@ import org.json.JSONObject
  * 设计：本类持有 10 个子工具实例，run() 按 action 构造对应的内部参数 JSON 后委托执行，
  * 因此每个 action 的返回结构/语义与原工具完全一致。AI 只需记住一个工具名 `terminal`。
  */
-class QuroTerminalTool : QuroTool {
+class QuroTerminalTool : QuroTool, QuroToolDelegation {
     override val name: String = "terminal"
 
     override val description: String = """
-应用内终端统一工具（原 10 个 terminal_* 工具合并为一个）。通过 action 分发，所有终端能力都在这里：
+【ZorvAI 终端】—— 应用内置终端会话的**底层驱动**（Termux 内部实现）。⚠️ 一般不要直接调用本工具。
+🔴 与 `termux` 的区别：`termux` = Termux 官方 bootstrap（PREFIX/pkg），用户说「终端」默认用它；
+   本工具（ZorvAI 终端）= 应用自己的终端会话驱动，管界面上那几个终端窗口。
 
-- run: 应用沙盒内一次性执行 shell 命令（设备 sh，无 proot/Linux）。返回 JSON：{exit_code, success, timed_out, output}。务必检查 exit_code/success。
-- exec: 在应用内 Linux 环境（proot + Ubuntu）里执行命令；返回带 distro 字段标明实际跑在哪（ubuntu / device）。Ubuntu 走 proot/Linux（与可见终端/「环境配置」页共用同一个 rootfs，用户已装的环境对 AI 可见），未就绪时会自动在后台开始安装（优先解压内置 Ubuntu，零下载）并返回失败，稍候重试即可。返回 JSON：{distro, source, exit_code, success, timed_out, output}。务必检查 exit_code/success。
-- write: 向当前交互式终端会话写入一行输入并回车（等价于在提示符后敲回车）。需终端界面已打开且存在活动会话；常用于让 AI 替用户在终端里执行命令或喂给交互式程序（如 python REPL）。
-- kill: 结束当前交互式终端会话（销毁常驻 shell 进程）。
-- status: 返回终端会话状态（是否存在、模式、是否忙碌、cwd、last_exit、last_interrupted）与 Linux 环境就绪度（ubuntu_ready）及全部会话列表。
-- interrupt: 中断交互式终端里正在运行的命令（等价于按 Ctrl+C / 界面「■ 中断」按钮）。
-- sessions: 列出所有终端会话（默认/额外/历史），含 id、名称、后端、是否默认、是否存活。
-- session_new: 创建一个新的终端会话（后端与默认一致），不自动成为默认。可选 name。
-- session_switch: 把指定 id 的会话切换为默认共享会话（AI 工具 / CMS 此后将使用该会话）。id 来自 sessions 的返回。
-- session_kill: 销毁指定 id 的会话；id=default 或省略则销毁默认共享会话。
+🔴 用户说「终端 / Termux / 命令行 / 跑个命令 / 装包 / bash / shell」时，
+   请调用 **`termux`** 工具 —— 那是 Termux 的对外统一入口，多会话（session_new/sessions/
+   session_switch/session_kill/write/interrupt）与环境执行（run/pkg）都在那里，语义完整且一致。
 
-参数：action(必填) + 按 action 选填 command / text / id / name。
-示例：
+什么时候才直接用本工具：
+- 需要操作「界面上已经打开的那个交互式终端」的底层会话（termux 转发到的就是这里）；
+- `termux` 明确返回环境不可用时的降级路径。
+
+各 action（仅供排查/降级时参考）：
+- run：应用沙盒内一次性执行设备 sh 命令（无 proot），返回 {exit_code, success, timed_out, output}
+- exec：在 proot + Ubuntu 里执行命令，返回带 distro 字段
+- write / interrupt / kill：向会话写一行输入 / 中断当前命令 / 结束会话
+- status / sessions / session_new / session_switch / session_kill：会话状态与多会话管理
+
+命令执行类 action（2026-11-11 合体并入，原来各自是独立工具）：
+- quroterm：QuroTerm 沙盒终端直接跑一条命令（command）
+- adb：本机 ADB shell / 无线调试（op=shell/tcp_status/tcp_enable/tcp_disable，command/port/timeout_ms）
+- tmux：tmux 会话管理（op=new_session/list_sessions/send_keys/capture/kill_session，name/keys/command）
+- keys：自定义按键绑定（op=save/list/get/delete/reset，name/key/command）
+- monitor：读 /proc 看负载、内存、进程（top_n）
+这些 action 的旧工具名已降级为内部实现，按原名仍可执行；本工具通过 QuroToolDelegation 声明真实子调用，审批/权限/超时不被合体绕过。
+
+示例（降级时）：
 - terminal(action="exec", command="ls -la")
-- terminal(action="status")
-- terminal(action="write", text="pwd")
-- terminal(action="session_switch", id="ab12cd34")
+- terminal(action="sessions")
 """.trimIndent()
 
     override val parametersJson: String = """
     {"type":"object","properties":{
-      "action":{"type":"string","description":"run/exec/write/kill/status/interrupt/sessions/session_new/session_switch/session_kill"},
-      "command":{"type":"string","description":"run / exec 用的 shell 命令"},
+      "action":{"type":"string","description":"run/exec/write/kill/status/interrupt/sessions/session_new/session_switch/session_kill/quroterm/adb/tmux/keys/monitor"},
+      "command":{"type":"string","description":"run / exec / quroterm / adb 用的 shell 命令"},
       "text":{"type":"string","description":"write 用的输入内容（一行命令）"},
       "id":{"type":"string","description":"session_switch / session_kill 用的会话 id（session_kill 缺省 default）"},
-      "name":{"type":"string","description":"session_new 用的会话名（可选）"}
+      "name":{"type":"string","description":"session_new / tmux / keys 用的名称"},
+      "op":{"type":"string","description":"adb/tmux/keys 的内部动作，见工具说明"},
+      "keys":{"type":"string","description":"tmux send_keys 要发送的按键"},
+      "key":{"type":"string","description":"keys 的按键组合，如 Ctrl+K"},
+      "port":{"type":"integer","description":"adb tcp_enable 端口"},
+      "timeout_ms":{"type":"integer","description":"adb / tmux 超时毫秒"},
+      "top_n":{"type":"integer","description":"monitor 显示的进程数"}
     },"required":["action"]}
     """.trimIndent()
 
@@ -67,6 +83,43 @@ class QuroTerminalTool : QuroTool {
     private val sessionNewTool = TerminalSessionNewTool()
     private val sessionSwitchTool = TerminalSessionSwitchTool()
     private val sessionKillTool = TerminalSessionKillTool()
+
+    // 2026-11-11 合体：命令执行类入口原来各自是独立工具，现在作为本工具的 action。
+    private val quroTermTool = QuroTermTool()
+    private val adbTermTool = QuroAdbTermTool()
+    private val tmuxTool = QuroTmuxTool()
+    private val keybindingTool = QuroKeybindingTool()
+    private val monitorTool = TermMonitorTool()
+
+    /** 转发外层参数给旧实现：剥掉外层 action，需要内层动作时用 op 还原。 */
+    private fun forwarded(obj: JSONObject, withAction: Boolean): String {
+        val o = JSONObject(obj.toString())
+        o.remove("action")
+        o.remove("op")
+        if (withAction) {
+            val op = obj.optString("op", "")
+            if (op.isNotBlank()) o.put("action", op)
+        }
+        return o.toString()
+    }
+
+    /**
+     * 新增的 5 个 action 实际执行的是已降级为内部实现的旧工具，
+     * 必须向引擎声明真实目标，否则审批 / 通道 / 权限 / 超时会被合体绕过。
+     * 原有 10 个会话动作由本工具自身驱动，返回空即按自身名字治理。
+     */
+    override fun governedCalls(arguments: String): List<Pair<String, String>> {
+        val a = runCatching { JSONObject(arguments) }.getOrElse { JSONObject() }
+        val target = when (a.optString("action", "")) {
+            "quroterm" -> "quroterm_exec"
+            "adb" -> "adb_term"
+            "tmux" -> "tmux"
+            "keys" -> "terminal_keys"
+            "monitor" -> "term_monitor"
+            else -> null
+        }
+        return if (target == null) emptyList() else listOf(target to arguments)
+    }
 
     override fun run(context: Context, arguments: String): String {
         val obj = JSONObject(arguments)
@@ -102,7 +155,12 @@ class QuroTerminalTool : QuroTool {
                 inner.put("id", id)
                 sessionKillTool.run(context, inner.toString())
             }
-            else -> "不支持的 action: $action\n可用: run/exec/write/kill/status/interrupt/sessions/session_new/session_switch/session_kill"
+            "quroterm" -> quroTermTool.run(context, forwarded(obj, withAction = false))
+            "adb" -> adbTermTool.run(context, forwarded(obj, withAction = true))
+            "tmux" -> tmuxTool.run(context, forwarded(obj, withAction = true))
+            "keys" -> keybindingTool.run(context, forwarded(obj, withAction = true))
+            "monitor" -> monitorTool.run(context, forwarded(obj, withAction = false))
+            else -> "不支持的 action: $action\n可用: run/exec/write/kill/status/interrupt/sessions/session_new/session_switch/session_kill/quroterm/adb/tmux/keys/monitor"
         }
     }
 }

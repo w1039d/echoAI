@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
@@ -82,6 +83,14 @@ private fun PageCanvas(
     content: @Composable () -> Unit
 ) {
     val scheme = theme.colorScheme
+    // 🔴 2026-11-04 手机屏钳制：把「页面实际可用宽」下发给整棵组件树 ——
+    //    固定宽度在 StyleResolver 统一取 min(值, 本值)，AI 写 width:1080 也不再横向溢出。
+    //    可用宽 = 屏宽 − 页边距，夹到阅读宽上限内；SDK 内不依赖 app 模块，
+    //    用 LocalConfiguration 拿屏宽（纯 Compose 语义，预览/真机一致）。
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val pageMaxWidth = ((configuration?.screenWidthDp ?: 360) - (GenUIDesignTokens.pagePaddingH * 2).value)
+        .coerceAtMost(GenUILayoutGuard.MAX_WIDTH_DP)
+        .coerceAtLeast(200f)
     // 🔴 2026-10-06 补全：原先只列了 scroll / list / lazy_column / column_scroll / virtual_list，
     // 漏掉了仓库里真实存在的 nested_scroll、custom_scroll、flex_column+方向属性 等类型。
     // 漏判的后果是**双重滚动**：根节点自己滚一层，PageCanvas 又套一层 verticalScroll，
@@ -89,30 +98,34 @@ private fun PageCanvas(
     val rootSelfScrolls = rootType.lowercase(Locale.ROOT) in SELF_SCROLLING_ROOT_TYPES
     Surface(color = scheme.background, modifier = modifier.fillMaxSize()) {
         val page = Modifier.fillMaxWidth().widthIn(max = GenUILayoutGuard.MAX_WIDTH_DP.dp)
-        if (rootSelfScrolls) {
-            Box(Modifier.fillMaxSize()) {
-                Column(
-                    page.align(Alignment.TopCenter)
-                        .padding(
-                    start = GenUIDesignTokens.pagePaddingH,
-                    end = GenUIDesignTokens.pagePaddingH,
-                    top = GenUIDesignTokens.pagePaddingTop,
-                    bottom = GenUIDesignTokens.pagePaddingBottom,
-                )
-                ) { content() }
-            }
-        } else {
-            // 内容可能远高于一屏（AI 常一次产出整页）→ 页面层负责滚动
-            Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                Column(
-                    page.align(Alignment.TopCenter)
-                        .padding(
-                    start = GenUIDesignTokens.pagePaddingH,
-                    end = GenUIDesignTokens.pagePaddingH,
-                    top = GenUIDesignTokens.pagePaddingTop,
-                    bottom = GenUIDesignTokens.pagePaddingBottom,
-                )
-                ) { content() }
+        androidx.compose.runtime.CompositionLocalProvider(
+            GenUILayoutGuard.LocalPageMaxWidth provides pageMaxWidth,
+        ) {
+            if (rootSelfScrolls) {
+                Box(Modifier.fillMaxSize()) {
+                    Column(
+                        page.align(Alignment.TopCenter)
+                            .padding(
+                        start = GenUIDesignTokens.pagePaddingH,
+                        end = GenUIDesignTokens.pagePaddingH,
+                        top = GenUIDesignTokens.pagePaddingTop,
+                        bottom = GenUIDesignTokens.pagePaddingBottom,
+                    )
+                    ) { content() }
+                }
+            } else {
+                // 内容可能远高于一屏（AI 常一次产出整页）→ 页面层负责滚动
+                Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    Column(
+                        page.align(Alignment.TopCenter)
+                            .padding(
+                        start = GenUIDesignTokens.pagePaddingH,
+                        end = GenUIDesignTokens.pagePaddingH,
+                        top = GenUIDesignTokens.pagePaddingTop,
+                        bottom = GenUIDesignTokens.pagePaddingBottom,
+                    )
+                    ) { content() }
+                }
             }
         }
     }
@@ -127,9 +140,10 @@ private fun PageCanvas(
  */
 private val SELF_SCROLLING_ROOT_TYPES = setOf(
     "scroll", "nested_scroll", "custom_scroll",
-    "list", "lazy_column", "column_scroll", "virtual_list",
-    "data_list", "media_list", "audio_list", "chat_list",
 )
+// 🔴 2026-11-06 P0：list/data_list/lazy_column 等的线上渲染器（GenListRenderer/DataListRenderer）
+//    是纯 Column 没有自滚，未注册类型走 FallbackRenderer 同样不滚 —— 留在本集合会让
+//    PageCanvas 跳过外层滚动 → 根类型为这些时整页超屏内容不可达。只有 scroll 族真自滚。
 
 /**
  * 创建并缓存 RenderContext
@@ -271,8 +285,30 @@ fun GenUIDialogOverlay(ctx: RenderContext) {
             shadowElevation = androidx.compose.ui.unit.Dp(0f)
         ) {
             val padding = StyleResolver.resolvePadding(currentDialog.style.padding)
-            Box(modifier = Modifier.padding(padding)) {
-                RenderChildren(currentDialog.children, ctx)
+            // 🔴 移动端适配修复（2026-11-04）：usePlatformDefaultWidth=false 下 Surface
+            //    wrap 内容、无宽度上限 —— 对话框子树里任何宽 child（fixed width 500）都横向出屏。
+            //    统一钳到「页面可用宽」，与 PageCanvas 同口径。
+            // 🔴 2026-11-06 P0：弹窗位于 PageCanvas 的 CompositionLocalProvider 之外，
+            //    此处读到的 LocalPageMaxWidth 是 staticCompositionLocalOf 的 360 默认值 ——
+            //    手机上弹窗可比页面版心更宽、平板上被钳成半宽。按 PageCanvas 同口径自算并提供。
+            val dialogConfiguration = androidx.compose.ui.platform.LocalConfiguration.current
+            val dialogMax = (((dialogConfiguration?.screenWidthDp ?: 360) - (GenUIDesignTokens.pagePaddingH * 2).value)
+                .coerceAtMost(GenUILayoutGuard.MAX_WIDTH_DP)
+                .coerceAtLeast(200f))
+            // 🔴 P1：长内容对话框底部被屏幕裁掉且无法滚 → 高度钳到屏高 80% + 内容可滚。
+            val dialogHMax = ((dialogConfiguration?.screenHeightDp ?: 800) * 0.8f).dp
+            androidx.compose.runtime.CompositionLocalProvider(
+                GenUILayoutGuard.LocalPageMaxWidth provides dialogMax
+            ) {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = dialogMax.dp)
+                        .heightIn(max = dialogHMax)
+                        .verticalScroll(rememberScrollState())
+                        .padding(padding)
+                ) {
+                    RenderChildren(currentDialog.children, ctx)
+                }
             }
         }
     }

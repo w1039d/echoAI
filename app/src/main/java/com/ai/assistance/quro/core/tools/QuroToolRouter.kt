@@ -29,7 +29,24 @@ import com.ai.assistance.quro.core.rag.ToolRagIndex
  * 检索层重写后召回 14/14=100%，前提才成立：
  *  - 模型查得到 → 弱模型也能靠 `match_intent` 走通；
  *  - `loaded` 落盘 → 重启后不必重新学一遍；
- *  - [ALWAYS_ON] 154 个高频工具仍每轮直接下发，覆盖绝大多数日常请求。
+ *  - [ALWAYS_ON] 43 个核心工具每轮直接下发；其余约 255 个全部走 [tool_router] 分类检索。
+ *
+ * ## 🔴 常驻集为什么必须小（2026-11-02 重构）
+ *
+ * 常驻集的大小直接等于**每轮请求的固定输入开销**：每个常驻工具都要把
+ * name + description + parametersJson 全量塞进 API 的 tools 字段。
+ * 它一度膨胀到 154 个 —— 那不是因为「这 154 个都高频」，而是因为**分类架构没做好**：
+ * 四处规则手写、两份实现靠注释人工同步、谁也没有全量覆盖约定，
+ * 工具分不出类 → `tool_router` 按分类列不出来 → 只好靠常驻硬塞来保证「至少能看见」。
+ *
+ * 现在的判据只有两条，缺一即进核心集：
+ *   ① 用户最高频的口语直接触发（现在几点 / 打开微信 / 记一下 / 搜一下）；
+ *   ② 缺了它整条链路就断（没有 read_screen 就没法操作屏幕，没有 bg_screen 就没法用后台屏）。
+ * 其余一律交给分类检索 —— 检索层已重写为分词 + 多字段加权，实测召回 100%，
+ * 且 [catalogSpec] 里明确写了「认为自己没有某个能力时，必须先查一遍再说」。
+ *
+ * ⚠️ 新增工具时**不要往这里加**，先去 [ToolTaxonomy] 给它一条正确的分类规则；
+ *    只有确实满足上面 ① 或 ② 才进核心集。
  * 若将来观察到弱模型「明明有工具却说不会」，**先查检索质量与 ALWAYS_ON 覆盖**，
  * 不要一上来就关掉这个开关——那会退回全量下发，也就退回了本轮要解决的问题。
  */
@@ -62,89 +79,63 @@ class QuroToolRouter(
         @Volatile var PROGRESSIVE: Boolean = true
 
         /**
+         * 解析 `action=call` 的转发目标，所有调用路径共用这一个口径。
+         * 返回 null 表示不是一次转发调用（或缺少目标名）。
+         */
+        fun parseForwardCall(args: org.json.JSONObject): Pair<String, String>? {
+            if (!args.optString("action").equals("call", ignoreCase = true)) return null
+            val target = args.optString("name").ifBlank { args.optString("tool") }.trim()
+            if (target.isBlank()) return null
+            val raw = args.opt("arguments")
+            val toolArgs = when {
+                raw == null || raw === org.json.JSONObject.NULL -> "{}"
+                else -> raw.toString().takeIf { it.isNotBlank() } ?: "{}"
+            }
+            return target to toolArgs
+        }
+
+        /**
          * 常驻核心集：高频、用户口语最常触发、依赖链最短的工具每轮都直接下发，
          * 模型无需先 discovery 即可调用（对应「AI 百分百先看哪些」）。
          * 其余工具经 tool_router 按需加载。
          */
         val ALWAYS_ON: Set<String> = setOf(
-            "get_current_time", "get_device_info", "calculate", "get_battery",
-            "get_wifi_info", "get_network_info", "get_sensors", "get_clipboard", "set_clipboard",
-            "vibrate",
-            "list_installed_apps", "launch_app", "search_and_launch_app", "get_package_name",
-            "get_active_notifications", "get_bluetooth_status", "toggle_flashlight",
-            "read_sms", "send_sms", "read_contacts",
-            "execute_intent", "send_broadcast",
-            "read_calendar", "write_calendar", "get_location", "geocode",
-            "list_files", "read_text_file", "browse_files", "file_read",
-            "write_file", "delete_file", "make_directory", "move_file", "copy_file", "find_files", "file_info",
-            "http_request", "open_web", "ai_browser", "browser_act",
-            // 自研端侧联网检索（常驻：涉及实时/事实类问题 AI 应优先主动调用）
-            "web_search", "read_url",
-            // 屏幕捕获授权（AI 主动发起 MediaProjection 系统授权，无需手动长按开关）
-            "enable_screen_capture",
-            "run_code", "creative_studio",
-            "terminal", "quroterm_exec",   // 合并后的统一终端工具（应用内 proot+Ubuntu / 设备 shell）
-            "speak", "stop_speak",
-            "set_alarm", "schedule_task", "list_scheduled_tasks", "delete_scheduled_task",
-            "memory_save", "memory_list", "memory_search", "memory_delete",
-            "experience_log", "experience_query", "experience_correct", "experience_version_check",
-            "knowledge_search", "knowledge_add", "knowledge_manage", "knowledge_rag_search",
-            "aiwps_create", "chat_doc", "enhanced_doc_create",
-            // CodeCanvas 出图：进常驻集，模型无需先 tool_router 就能直接调
-            // （与 image_gen 分工：确定性渲染 vs 厂商生图）。
-            "codecanvas_probe", "codecanvas_script", "codecanvas_markup",
-            "ui_card", "ui_widget", "ui_control",
-            // 🟥 zxwidget 动态交互界面（zx_web_card / zx_catalog）**必须常驻**。
-            //   它是「AI 把结构化结果画成可交互控件、直接长在对话框里」的唯一入口，
-            //   与 ui_card/ui_widget 同属「用户看得见的产出通道」，却漏在了常驻集之外。
-            //
-            //    漏掉的后果**不是「要 Model 先 discovery 一下」那么轻**：
-            //    PROGRESSIVE=true（默认）时每轮只下发 ALWAYS_ON ∪ loaded，
-            //    于是 tools 字段里根本没有 zx_web_card —— 模型即使从系统提示词的
-            //    工具清单里读到它、也照着调了，这次调用也落不到真实工具上
-            //    （真实表现：AI 说自己画了界面 / 退化成纯文本罗列 / 干脆不画），
-            //    用户报的「zxwidget 根本渲染不了」就是这个。
-            //    2026-10-13：渲染链路（[ZxWebCardTool] → 消息上的工具调用 →
-            //    [com.ai.assistance.quro.ui.chat.ZxWidgetInline]）整条是通的、
-            //    正是「入口没接线」把它废掉——本仓反复出现的同一类故障。
-            "zx_web_card", "zx_catalog",
-            // 节点编辑器：AI 直接读写节点流工程（与工具中心面板共享 studio/flow/*.qne）
-            "node_editor",
-            "mcp_servers", "mcp_list_tools", "mcp_call", "mcp_deploy", "mcp_undeploy", "mcp_list_local",
-            "mcp_aci_list", "mcp_aci_call", "mcp_aci_bridge",
-            "auth_service_add", "auth_service_list", "auth_service_remove",
-            "cms_list", "cms_call", "cms_status", "cms_logs", "cms_result", "cms_run_dag",
-            "cms_deploy_terminal", "cms_undeploy_terminal", "priv_status", "cms_engine_status",
-            "aci_list", "aci_call",
-            "workspace_write", "workspace_read", "workspace_list",
-            "read_screen", "get_foreground_app", "get_screen_state",
-            "tap_screen", "swipe_screen", "long_press_screen", "input_text",
-            "scroll_screen", "global_action",
-            "ai_type_text", "ai_press_enter", "ai_press_send",
-            "local_music_player", "local_video_player", "list_media", "music_play",
-            "shizuku_exec", "shizuku_root_exec", "freeze_app", "install_app", "shizuku_status",
-            "lock_screen", "device_admin_status", "set_camera_disabled",
-            "root_exec", "root_status",
-            "linux_run", "linux_install", "linux_start", "linux_stop", "linux_status",
-            // 墨语言（Mo）独立运行时：编译/运行 .mo、读写源码修 bug。工具链零依赖、不经 Ubuntu，
-            // 属于高频开发能力，故常开下发（漏了这里 = 每轮靠检索召回，弱模型容易说"不会"）。
-            "moyu",
-            "harness",
-            "dev_env",
-            "fluid_cloud_notify",
-            // 隔离沙箱 + 私有数据库只读查询（应用内免权限）
-            "sandbox", "private_db",
-            // ★ APK 级插件框架总控：组件扩展与插件生态的唯一入口（装/卸/重载/调用插件工具/开插件界面）
-            "apk_plugin",
-            // 记忆工程五件套：用户显式说「记住/回忆/导出记忆」时不该先逼模型去查目录
-            "memory_space", "memory_rebuild", "memory_autosave", "memory_window_plan", "memory_export",
-            // 多智能体：spawn_subagent 是「拆解复杂任务」的默认路径
+            "get_current_time", "get_device_info", "calculate",
+            "get_battery", "list_installed_apps", "launch_app",
+            "file_write", "file_read", "list_dir", "file_info",
+            "http_request", "open_web",
+            // 🔴 2026-11-07 补合体工具名：ALWAYS_ON 与 coreNames 同为白名单，
+            //    缺名会让 PROGRESSIVE 路由静默丢弃这些工具。
+            "clipboard", "visual_popup",
+            "read_sms",
+            "send_sms", "read_contacts", "read_calendar",
+            "write_calendar", "alarm_clock", "task_schedule",
+            // 8 族合体名由末尾的 QuroUnifiedToolNames.ALL 并入；这里只留散装期的真实常驻名。
+            "termux",
+            "speak",
+            "bg_screen", "ui_widget",
+            "ui_control", "zx_web_card",
+            // 🔴 可视化小卡片是独立分类且是用户高频口语（「小卡片」），必须常驻：
+            //   过去只靠 discovery，模型既不知道 visual_card 存在、也把它当弹窗类，
+            //   结果「AI 永远不用可视化小卡片、老用动态UI/富组件顶替」。
+            "visual_card", "visual_card_skeleton",
+            // 🔴 技能按需加载：系统提示词只注入 Skills Catalog 元数据，全文必须靠本工具取。
+            //   注册在 QuroBuiltInTools，但过去没进 ALWAYS_ON / 能力目录 → 模型查不到、
+            //   于是「技能开关似乎没用、AI 也不会去读技能全文」。与可视化小卡片同一病根。
+            "skill",
+            // 确定性出图三件套：用户历史上明确反馈「新加的代码生图 AI 根本查不到」，
+            // 保留在常驻里（不靠检索），避免同类问题复发。
+            "codecanvas_script", "codecanvas_markup",
             "spawn_subagent",
-            // 可视化弹窗与询问（ui_card / ui_widget / ui_control 之外的另两个入口）
-            "visual_popup", "visual_ask",
-            // 确定性编排（WorkflowEngine 三件套，已接 RunStore 与依赖解析）
-            "wf_create", "wf_trigger", "wf_run_status",
-        )
+            // 2026-11-12 常驻集瘦身的取舍说明：
+            //  - 删幽灵名：search_and_launch_app/list_files/read_text_file/browse_files（第一批合体退役，
+            //    注册表里已无此名，留着只是死字符串）；web_search/read_url/read_url（并入 web 合体名，
+            //    ALL 已带）；read_screen/tap_screen/input_text/get_foreground_app/device_control/terminal
+            //    （并入 screen/keyboard/permissions/terminal 合体名，ALL 已带）；codecanvas_probe
+            //    （被 attachPreflight 降级为 codecanvas_script 的 auto_probe 参数，名字已不在 map）。
+            //  - 上限约束见 ToolTaxonomyTest.常驻核心集不得超过48个：合体后 8 个族入口 + 上述核心
+            //    恰好 <= 48，每轮固定 schema 开销反而比合体前更小。
+        ) + QuroUnifiedToolNames.ALL
 
         private val CATALOG_PARAMS_JSON = """{
   "type": "object",
@@ -152,11 +143,12 @@ class QuroToolRouter(
     "action": {
       "type": "string",
       "description": "操作类型",
-      "enum": ["list_categories", "list_tools", "match_intent", "match_everything", "get_schema", "get_best_practices", "get_directory_summary"]
+      "enum": ["list_categories", "list_tools", "list_screen_tools", "match_intent", "match_everything", "get_schema", "call", "get_best_practices", "get_directory_summary"]
     },
     "category": { "type": "string", "description": "分类名（list_tools 使用）" },
     "intent": { "type": "string", "description": "用户意图描述（match_intent 使用）" },
-    "name": { "type": "string", "description": "工具名称（get_schema 使用）" }
+    "name": { "type": "string", "description": "工具名称（get_schema / call 必填；用工具真实名字，不是动作名）" },
+    "arguments": { "type": "object", "description": "call 使用：传给目标工具的参数对象。不确定字段时先 get_schema(name=...) 查完整参数再填，不要猜" }
   },
   "required": ["action"]
 }"""
@@ -167,8 +159,8 @@ class QuroToolRouter(
     }
 
     /** 全部可用工具规格（每次 ask 刷新，保留 loaded 状态）。 */
-    private var allSpecs: List<QuroToolSpec> = allSpecs
-    private var specByName: Map<String, QuroToolSpec> = allSpecs.associateBy { it.name }
+    @Volatile private var allSpecs: List<QuroToolSpec> = allSpecs
+    @Volatile private var specByName: Map<String, QuroToolSpec> = allSpecs.associateBy { it.name }
 
     init {
         // 工具能力目录以本 router 的真实 specs 为单一真相源，确保 match_intent / get_schema 查到的目录
@@ -180,8 +172,8 @@ class QuroToolRouter(
         restore()
     }
 
-    /** 对话级已加载工具（跨轮次保留，并落盘持久化）。 */
-    private val loaded = LinkedHashSet<String>()
+    /** 对话级已加载工具（跨轮次保留，并落盘持久化）。集群多角色共用一个 router，读写需并发安全。 */
+    private val loaded: MutableSet<String> = java.util.concurrent.CopyOnWriteArraySet()
 
     fun setSpecs(specs: List<QuroToolSpec>) {
         allSpecs = specs
@@ -262,21 +254,52 @@ class QuroToolRouter(
         return out
     }
 
-    /** 处理模型对 tool_router 的调用，返回结果文本（get_schema 会标记工具为已加载）。 */
+    /** 供主链路在 call 转发成功后顺手标记「已加载」，下一轮可直接调用真实工具。 */
+    fun markLoaded(name: String) {
+        if (name.isBlank()) return
+        // 只记录本轮目录里真实可见的工具。若把全量注册表里的隐藏/退役名写进 loaded，
+        // catalogSpec 会宣称「已可直接调用」，但 tools 字段根本没有它的 schema。
+        if (specByName.containsKey(name)) {
+            loaded.add(name)
+            persist()
+        }
+    }
+
+    /**
+     * 转发目标是否允许由 call 代为执行。
+     * 只放行本轮目录里可见的工具：被人格分类屏蔽、刻意隐藏的目录工具、
+     * 只有 spec 没有实现的编排工具，都不能借这条通道绕过工具集裁剪。
+     */
+    fun isCallableTarget(name: String): Boolean =
+        name.isNotBlank() &&
+            name != "tool_router" && name != "tool_discovery" && name != "spawn_subagent" &&
+            specByName.containsKey(name)
+
+    /** 处理模型对 tool_router 的调用，返回结果文本（get_schema / call 会标记工具为已加载）。 */
     fun handle(name: String, arguments: String): String {
         val args = runCatching { org.json.JSONObject(arguments) }.getOrElse { org.json.JSONObject() }
         val action = args.optString("action", "list_categories")
         return when (action) {
             "list_categories" -> listCategories()
             "list_tools" -> listTools(args.optString("category"))
+            "list_screen_tools" -> listScreenTools()
             "match_intent" -> matchIntent(args.optString("intent"))
             // 跨域检索：工具 + 系统提示词规则 + UI 组件 + 界面交付路径一次给。
             // 与 match_intent 的分工：那个只答「哪个工具」，这个答「我该走哪条路」。
             "match_everything" -> matchEverything(args.optString("intent"))
             "get_schema" -> getSchema(args.optString("name"))
+            "call" -> {
+                val f = parseForwardCall(args)
+                if (f == null) {
+                    "call 需要 name（要执行的工具名）与 arguments（参数对象）。"
+                } else {
+                    "本通道不代为执行工具。请直接调用 `${f.first}`（参数 ${f.second}）；" +
+                        "不确定参数时先用 get_schema(name=\"${f.first}\")。"
+                }
+            }
             "get_best_practices" -> ToolCapabilityDirectory.buildBestPractices()
             "get_directory_summary" -> buildCompactIndex()
-            else -> "未知操作：$action（支持 list_categories / list_tools / match_intent / match_everything / get_schema / get_best_practices / get_directory_summary）"
+            else -> "未知操作：$action（支持 list_categories / list_tools / match_intent / match_everything / get_schema / call / get_best_practices / get_directory_summary）"
         }
     }
 
@@ -285,21 +308,25 @@ class QuroToolRouter(
     private fun catalogSpec(): QuroToolSpec {
         val desc = buildString {
             appendLine("# 工具路由目录（RAG 式按需检索，禁止瞎猜工具名）")
-            appendLine("你拥有大量工具，但每轮只下发【已加载】工具的【真实可执行 schema】。先用本工具检索，再调用。")
+            appendLine("你拥有大量工具，但每轮只下发【已加载】工具的【真实可执行 schema】。检索、加载、执行都可以用本工具一次完成。")
             appendLine()
             appendLine("## 🔴 强制工作流（不确定就查，不要凭猜）")
-            appendLine("1. 收到用户需求 → 先 `match_intent(intent=...)` 用**用户的原话**检索（最常用，一步到位）。")
-            appendLine("2. 结果里挑最合适的 → `get_schema(name=...)` 拿到完整参数与用法，**下一轮起即可直接调用**。")
+            appendLine("1. 收到用户需求 → 先 `match_intent(intent=...)` 用**用户的原话**检索（最常用）。")
+            appendLine("2. 拿到工具名后有两种走法，都**不需要多等一轮**：")
+            appendLine("   · 直接 `call(name=..., arguments={...})` —— 由本工具代为执行，一次工具调用完成发现+执行；")
+            appendLine("   · 或 `get_schema(name=...)` 看完整参数，再用 `call` 执行，下一轮也可直接调用真实工具。")
             appendLine("3. `match_intent` 没给出结果 → `list_categories()` 看有哪些类，再 `list_tools(category=...)`。")
-            appendLine("4. 你已知道工具名 → 直接 `get_schema(name=...)`，不必先 match_intent。")
+            appendLine("4. 你已知道工具名与参数 → 直接 `call`，不必先 match_intent / get_schema。")
             appendLine("⚠️ 只要你认为自己没有某个能力（哪怕从没听说过这个工具），**必须先查一遍再说**。")
             appendLine("   下面的分类清单里可能就有它；绝大多数工具不会自动出现在你的 tools 字段里。")
             appendLine()
             appendLine("## 可用操作")
             appendLine("- `match_intent(intent=\"用户需求描述\")`：按意图匹配工具。**首选**。")
             appendLine("- `get_schema(name=\"工具名\")`：返回完整参数 JSON Schema + 专属用法，并加载它。")
+            appendLine("- `call(name=\"工具名\", arguments={...})`：**直接执行**该工具，无需等下一轮 schema 下发；会同时加载它。")
             appendLine("- `list_categories()`：列出所有工具分类。")
             appendLine("- `list_tools(category=\"分类名\")`：查看某分类下的工具及其说明。")
+            appendLine("- `list_screen_tools()`：一次性列出**全部看屏/屏幕操作工具**（读屏、截图、点按、UI树、视觉分析、后台虚拟屏 bg_screen、ADB 截屏投屏…），AI 操控虚拟屏或读屏前先用它摸底。")
             appendLine("- `get_directory_summary()`：全部工具 name + 说明（较长，只在确实需要时调用）。")
             appendLine()
             appendLine("## 当前已加载（可直接调用，无需再查）：${if (loaded.isEmpty()) "（暂无可调，先用 match_intent 检索你需要的）" else loaded.joinToString(", ")}")
@@ -321,7 +348,7 @@ class QuroToolRouter(
         persist() // 立即落盘：进程被杀后不必重新 get_schema 一次
         val info = ToolCapabilityDirectory.getToolInfo(toolName)
         return buildString {
-            appendLine("## ✅ 已加载工具：$toolName（下一轮起可直接调用，无需再查）")
+            appendLine("## ✅ 已加载工具：$toolName（可用 call(name=\"$toolName\", arguments={...}) 直接执行，下一轮起也可直接调用）")
             appendLine()
             appendLine("**分类**：${info?.category?.displayName ?: "通用"}")
             appendLine("**说明**：${spec.description}")
@@ -340,8 +367,13 @@ class QuroToolRouter(
                 if (info.tips.isNotEmpty()) {
                     appendLine(); appendLine("**使用技巧**："); info.tips.forEach { appendLine("- $it") }
                 }
-                if (info.relatedTools.isNotEmpty()) {
-                    appendLine(); appendLine("**相关工具**：${info.relatedTools.joinToString("、")}")
+                // 指南里的相关工具是历史手写字符串，合体后可能指向已退役的旧名。
+                // 只输出本轮目录里真实存在的名字，模型才不会照着调出「未知工具」。
+                val related = info.relatedTools.filter { r ->
+                    specByName.containsKey(r.substringBefore("(").trim())
+                }
+                if (related.isNotEmpty()) {
+                    appendLine(); appendLine("**相关工具**：${related.joinToString("、")}")
                 }
             } else {
                 appendLine(); appendLine("（该工具暂无详细使用指南，请按上方参数 Schema 调用。）")
@@ -367,6 +399,39 @@ class QuroToolRouter(
             tools.sortedBy { it.name }.forEach { appendLine("- ${it.name}：${it.description}") }
             appendLine()
             appendLine("需要某工具的完整参数与用法，调 get_schema(name=工具名) 加载。")
+        }
+    }
+
+    /**
+     * 一次性列出「看屏 / 屏幕操作」能力全家桶。
+     *
+     * 解决用户实测反馈的「AI 操控虚拟屏时不知道已有的全部看屏工具」：把读屏、截图、点按滑动、
+     * UI 控件树、视觉分析、图像识别、后台虚拟屏（bg_screen）、ADB 截屏投屏等屏相关工具
+     * 全部聚到一屏，让模型在操控虚拟屏 / 读屏 / 截图前先摸底。
+     */
+    private fun listScreenTools(): String {
+        val tools = ToolCapabilityDirectory.getScreenTools()
+        val names = tools.map { it.name }.toSet()
+        return buildString {
+            appendLine("## 看屏 / 屏幕操作 工具全家桶（${tools.size} 个）")
+            appendLine()
+            appendLine("🔴 使用边界：")
+            appendLine("- `bg_screen` 是**后台虚拟屏**（不打扰用户主屏，开屏需 Shizuku）；其余是操作**用户正在看的主屏**（会抢焦点、打断用户）。")
+            appendLine("- 用户说「别打扰我 / 后台做 / 悄悄做」→ 用 `bg_screen`；用户说「点我屏幕上这个」→ 用 `tap_screen`/`read_screen` 等主屏工具。")
+            appendLine()
+            tools.sortedByDescending { it.priority }.forEach { t ->
+                appendLine("### ${t.name}（${t.category.displayName}）")
+                appendLine("- **说明**：${t.description}")
+                appendLine("- **使用场景**：${t.useCases.joinToString("、")}")
+                if (t.examples.isNotEmpty()) appendLine("- **示例**：`${t.examples.first()}`")
+                appendLine()
+            }
+            val missing = ToolCapabilityDirectory.SCREEN_TOOL_FAMILY.filter { it !in names }
+            if (missing.isNotEmpty()) {
+                appendLine("（以下本机未注册/未启用，按需跳过：${missing.joinToString(", ")}）")
+            }
+            appendLine()
+            appendLine("需要某工具的完整参数与用法 → get_schema(name=工具名)。")
         }
     }
 
@@ -471,66 +536,12 @@ class QuroToolRouter(
     // ───────────────────────── 分类推断（目录里没有的工具按命名归类） ─────────────────────────
 
     private fun categorize(name: String): ToolCapabilityDirectory.ToolCategory? {
-        ToolCapabilityDirectory.getToolInfo(name)?.category?.let { return it }
-        return when {
-            name == "apk_plugin" -> ToolCapabilityDirectory.ToolCategory.PLUGIN
-            name.startsWith("aip_") -> ToolCapabilityDirectory.ToolCategory.AIP_DOC
-            // zxwidget 动态交互界面：与 ToolCapabilityDirectory.inferCategory **同源**（两处都加）。
-            // 🔴 本函数最后是 `else -> null`，所以漏掉这条 = 从路由索引里彻底消失：
-            //   tool_router 的 match_intent / list_tools 都查不到 zx_catalog / zx_web_card，
-            //   模型即使想用也无从发现（用户报的「AI 根本不会用 zxwidget」就是这条）。
-            name.startsWith("zx_") -> ToolCapabilityDirectory.ToolCategory.ZXWIDGET
-            name in setOf("ui_dsl_spec", "ui_validate") -> ToolCapabilityDirectory.ToolCategory.DYNAMIC_UI
-            name == "game_ui" -> ToolCapabilityDirectory.ToolCategory.DYNAMIC_UI
-            // 生成式 UI 画布 + Web 应用工程：与 ToolCapabilityDirectory.inferCategory 同源，
-            // 保证"目录里没手写条目的 genui_* 工具"也能落进 GENUI 分类，而不是掉到 BASIC。
-            name.startsWith("genui_") || name == "miniapp" -> ToolCapabilityDirectory.ToolCategory.GENUI
-            name.startsWith("workspace_") -> ToolCapabilityDirectory.ToolCategory.WORKSPACE
-            name.startsWith("aci_") -> ToolCapabilityDirectory.ToolCategory.APP_MANAGEMENT
-            name.startsWith("mcp_") -> ToolCapabilityDirectory.ToolCategory.NETWORK_WEB
-            name.startsWith("cms_") -> ToolCapabilityDirectory.ToolCategory.AI_CAPABILITIES
-            name.startsWith("memory_") || name.startsWith("experience_") || name.startsWith("knowledge_") ->
-                ToolCapabilityDirectory.ToolCategory.KNOWLEDGE_MEMORY
-            name == "terminal" || name.startsWith("terminal_") || name.startsWith("linux_") || name.startsWith("quroterm_") ->
-                ToolCapabilityDirectory.ToolCategory.TERMINAL_LINUX
-            // 墨语言独立运行时：必须与 ToolCapabilityDirectory.inferCategory 同源，
-            // 否则本函数末尾 `else -> null` 会让 moyu 从路由索引里彻底消失。
-            name == "harness" || name.startsWith("harness_") ->
-                ToolCapabilityDirectory.ToolCategory.TERMINAL_LINUX
-            name == "moyu" || name.startsWith("moyu_") ->
-                ToolCapabilityDirectory.ToolCategory.TERMINAL_LINUX
-            name.startsWith("ui_") -> ToolCapabilityDirectory.ToolCategory.UI_CARDS
-            name.startsWith("skill__") -> ToolCapabilityDirectory.ToolCategory.AI_CAPABILITIES
-            // CodeCanvas 确定性渲染出图：与 ToolCapabilityDirectory.inferCategory **同源**。
-            //   🔴 本函数最后是 `else -> null`（不分类，直接从路由索引里消失），
-            //   所以漏掉这条的后果比 inferCategory 更严重：tool_router 的 match_intent / list_tools
-            //   都找不到 codecanvas_*，模型即使想调也「查不到」。
-            name.startsWith("codecanvas_") -> ToolCapabilityDirectory.ToolCategory.AI_CAPABILITIES
-            // 新集群（tool-first 重写）：一组 cluster_* 工具，归到 AI 能力类，避免从路由索引消失。
-            name.startsWith("cluster_") -> ToolCapabilityDirectory.ToolCategory.AI_CAPABILITIES
-            name in setOf("visual_analysis", "visual_question", "visual_action", "visual_popup", "visual_custom_popup") ->
-                ToolCapabilityDirectory.ToolCategory.VISUAL_INTERACT
-            name in setOf("read_screen", "tap_screen", "swipe_screen", "long_press_screen", "scroll_screen",
-                "input_text", "get_foreground_app", "get_screen_state", "screenshot", "screenshot_base64") ->
-                ToolCapabilityDirectory.ToolCategory.ACCESSIBILITY
-            name.startsWith("send_sms") || name.startsWith("read_contacts") || name.startsWith("read_sms") ||
-                name.contains("calendar") -> ToolCapabilityDirectory.ToolCategory.COMMUNICATION
-            name.startsWith("launch_app") || name.startsWith("open_app") || name.startsWith("list_installed") ||
-                name.startsWith("search_and_launch") || name.startsWith("install_app") || name.startsWith("freeze_app") ||
-                name.startsWith("get_package_name") -> ToolCapabilityDirectory.ToolCategory.APP_MANAGEMENT
-            name.startsWith("volume") || name.startsWith("brightness") || name.startsWith("wifi") ||
-                name.startsWith("bluetooth") || name.startsWith("notification") || name.startsWith("airplane") ||
-                name.startsWith("screen_rotation") || name.startsWith("set_timer") ->
-                ToolCapabilityDirectory.ToolCategory.SYSTEM_CONTROL
-            name.startsWith("image") || name.startsWith("video") || name.startsWith("audio") ||
-                name.startsWith("music") || name.startsWith("local_") || name.startsWith("media") ||
-                name.startsWith("list_media") -> ToolCapabilityDirectory.ToolCategory.MEDIA
-            name.startsWith("shizuku") || name.startsWith("root_") || name.startsWith("lock_screen") ||
-                name.startsWith("device_admin") || name.startsWith("set_camera") || name.startsWith("priv_") ->
-                ToolCapabilityDirectory.ToolCategory.SECURITY
-            name.startsWith("get_") || name in setOf("calculate", "vibrate", "set_clipboard", "get_clipboard") ->
-                ToolCapabilityDirectory.ToolCategory.BASIC
-            else -> null
-        }
+        // 🔴 2026-11-02 重构：改调 ToolTaxonomy（单一真相源）。
+        // 原来这里是与 ToolCapabilityDirectory.inferCategory **几乎逐行重复**的手写 when，
+        // 两边靠注释「必须同源」人工同步，已经漂移（cms_* 一边 CMS_DEVELOPMENT 一边 AI_CAPABILITIES）。
+        // 更要命的是本函数末尾是 `else -> null`：没被覆盖的工具**直接从路由索引消失**，
+        // tool_router 的 list_tools / match_intent 永远查不到它们（实测 100/239 落这个坑）。
+        // 现在由 ToolTaxonomy 兜底保证一定有分类，不再有「工具存在但查不到」的情况。
+        return ToolTaxonomy.categoryOf(name)
     }
 }

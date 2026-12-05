@@ -7,9 +7,17 @@ import org.json.JSONObject
 import com.ai.assistance.quro.core.QuroToolCall
 import com.ai.assistance.quro.core.QuroToolResult
 import com.ai.assistance.quro.core.QuroToolSpec
+import com.ai.assistance.quro.core.chat.ApprovalGate
+import com.ai.assistance.quro.core.chat.ApprovalMemory
+import com.ai.assistance.quro.core.chat.ApprovalPolicy
+import com.ai.assistance.quro.core.chat.ApprovalRequest
 import com.ai.assistance.quro.core.agent.loop.ClosedLoopExecutor
+import com.ai.assistance.quro.core.agent.loop.DEFAULT_TABLE
 import com.ai.assistance.quro.core.agent.loop.ExecResult
+import com.ai.assistance.quro.core.agent.loop.FailurePolicyRegistry
 import com.ai.assistance.quro.core.agent.loop.FailureType
+import com.ai.assistance.quro.core.agent.loop.RecoveryAction
+import com.ai.assistance.quro.core.agent.loop.ScenarioFailurePolicy
 import com.ai.assistance.quro.core.agent.loop.ToolOutcome
 import com.ai.assistance.quro.core.mcp.DroidMcp
 import com.ai.assistance.quro.core.mcp.McpTool
@@ -34,6 +42,22 @@ interface QuroTool {
     val parametersJson: String
     fun run(context: Context, arguments: String): String
 
+    /**
+     * 本次调用的执行预算（毫秒），默认 [TOOL_EXEC_TIMEOUT_MS]（60s）。
+     *
+     * ## 为什么按参数算而不是固定值（#496）
+     * 有些工具**天然长跑**，其自身 API 就带超时参数（如 `harness` 的
+     * `timeout_seconds`，默认 600s、上限 3600s）。此前所有工具共用 60s 硬超时，
+     * harness 派活每次都在 60s 被强杀（连同 QuroToolProcesses 杀掉引擎会话），
+     * 闭环的 TIMEOUT 策略又按默认表原样重跑两次 —— 用户侧就是
+     * 「活已经干了但看不到过程和结果，答复一片空白」。
+     *
+     * 长跑工具 override 本函数，按同一个超时参数返回预算。
+     * 实现约定：预算 ≥ 工具自身超时，绝不小于 —— 否则外层先杀、任务还在跑，
+     * 结果永远回不来。
+     */
+    fun execTimeoutMs(arguments: String): Long = TOOL_EXEC_TIMEOUT_MS
+
     /** 该工具运行前需确保已授予的危险权限（运行时申请）。默认无。 */
     val requiredPermissions: List<String> get() = emptyList()
 
@@ -52,6 +76,47 @@ interface QuroTool {
      * 拿不准就填 false。
      */
     val readOnly: Boolean get() = false
+
+    /**
+     * 该工具执行前是否**需要用户审批**（危险/不可逆/高副作用）。
+     *
+     * 默认 false（大多数工具不需要审批）；只有「执行 shell、写/删文件、
+     * 控制手机、发消息、支付、装卸应用」这类**一旦执行就无法撤回**的工具才填 true。
+     *
+     * 审批在 [QuroAssistant] 的工具执行协程里拦截：调用 [com.ai.assistance.quro.core.chat.ApprovalGate.awaitDecision]
+     * 挂起等用户在审批卡上拍板；拒绝则短路，工具不执行。
+     *
+     * 与 [requiredPermissions] 的区别：权限是**系统级一次性授权**（运行时申请），
+     * 审批是**每一次调用前的业务确认**（用户主观判断这次该不该做）。
+     */
+    val requiresApproval: Boolean get() = false
+
+    /**
+     * 风险等级提示（可选）：审批卡上显示的醒目风险说明，如「不可逆」「涉及扣款」。
+     * 仅当 [requiresApproval] 为 true 时有意义；为空则只展示默认提示。
+     */
+    val risk: String? get() = null
+
+    /**
+     * 用于「按 Bot 隔离工具」——人格卡可用 [QuroPersona.enabledToolCategories]
+     * 声明启用的类别白名单，未命中类别的工具不下发给该 Bot。
+     *
+     * 默认 [ToolCategory.GENERAL]（通用）。类别清单见 [ToolCategory]。
+     * 实现者可在 override 时改类别；未显式声明的工具归入 general，保证白名单为空（=全部）时零影响。
+     */
+    val category: String get() = ToolCategory.GENERAL
+}
+
+/**
+ * 合体工具向引擎声明「本次调用实际会执行哪些旧实现」。
+ *
+ * 合体工具在自身 run() 内部转调旧实现，若引擎只按外层名字做治理，
+ * 审批、权限通道、超时预算、通道开关会全部落空。实现本接口后，
+ * 引擎按返回的真实目标逐项施加同一套治理，合体不改变任何安全语义。
+ */
+interface QuroToolDelegation {
+    /** 子调用工具名 → 透传参数。返回空表示按自身名字治理。 */
+    fun governedCalls(arguments: String): List<Pair<String, String>>
 }
 
 /** 工具注册表（持有全部原创工具）。 */
@@ -63,13 +128,50 @@ class QuroToolRegistry {
 
     private val map = LinkedHashMap<String, QuroTool>()
 
+    /**
+     * 合体之后退役、但仍按原名可解析的旧实现。
+     *
+     * 这里的工具**不进 all()/specs()**，也就是不再下发给模型，界面上只会出现合体后的
+     * 单个入口；但 get(旧名) 依旧命中原实现，参数格式一字不变。历史会话回放、
+     * 工作流/工具内部按旧名互相调用、审批策略与能力目录里的旧名因此全部保持有效，
+     * 「合体」不需要以「删名字」为代价。
+     */
+    private val legacy = LinkedHashMap<String, QuroTool>()
+
     /** 技能可调用（function calling）总开关：false=技能仅注入系统提示词，不下发为工具函数。 */
     var skillToolsEnabled: Boolean = true
     /** 最多下发的技能工具数量（避免工具集过大被 API 中转静默丢弃）。 */
     var maxSkillTools: Int = 16
 
+    @Synchronized
     fun register(tool: QuroTool) {
         map[tool.name] = tool
+    }
+
+    /** 把已注册工具降级为内部实现：不再下发模型，但按原名仍可执行。 */
+    @Synchronized
+    fun demote(name: String) {
+        map.remove(name)?.let { legacy[name] = it }
+    }
+
+    /** 内部旧实现直取（供合体分派器调用；绕开 get 以免同名解析成自身）。 */
+    @Synchronized
+    fun legacy(name: String): QuroTool? = legacy[name]
+
+    /**
+     * 已降级为内部实现的旧工具名。
+     *
+     * 供 `UnifiedToolingContractTest` 断言「降级 = 真的不再下发」：
+     * 合体最容易出的错就是「注册表里还在 all() 里」——模型侧看到两个入口，
+     * 分类构架立刻变成两套说法。
+     */
+    @Synchronized
+    internal fun legacyNames(): Set<String> = legacy.keys.toSet()
+
+    /** 注册合体工具：先把被吸收的旧实现降级，再把合体工具放进可下发集合。 */
+    fun installUnified(tool: QuroTool, absorbed: Collection<String>) {
+        absorbed.forEach { demote(it) }
+        register(tool)
     }
 
     /**
@@ -77,8 +179,12 @@ class QuroToolRegistry {
      * 反向级联：删除「技能工具」（skill__<name>）时，同步删除对应的用户技能定义，
      * 否则下次 mergeSkills 会把该技能重新注册为工具「复活」，造成「工具删了技能还在」的悬挂（#913）。
      */
+    @Synchronized
     fun remove(name: String): Boolean {
-        val removed = map.remove(name) != null
+        // 两张表都要删，不能用 || 短路：同名若同时存在会留下幽灵实现。
+        val inMap = map.remove(name) != null
+        val inLegacy = legacy.remove(name) != null
+        val removed = inMap || inLegacy
         if (removed && name.startsWith("skill__")) {
             appContext?.let { ctx ->
                 QuroSkillStore.load(ctx).firstOrNull { QuroSkill.toolNameOf(it.name) == name }
@@ -88,10 +194,29 @@ class QuroToolRegistry {
         return removed
     }
 
-    fun get(name: String): QuroTool? = map[name]
+    @Synchronized
+    fun get(name: String): QuroTool? = map[name] ?: legacy[name]
+
+    @Synchronized
     fun all(): List<QuroTool> = map.values.toList()
+
+    @Synchronized
     fun specs(): List<QuroToolSpec> = map.values.map {
         QuroToolSpec(it.name, it.description, it.parametersJson)
+    }
+
+    /**
+     * 执行层全集：可下发工具 + 降级为内部实现的旧名。
+     *
+     * 引擎派发用的是这张表，模型下发用的是 [all]。二者分离后，
+     * 历史会话、工作流、能力目录里按旧名的调用仍能走完整治理链路执行，
+     * 同时旧名不会再出现在 tools 字段里。
+     */
+    @Synchronized
+    fun executableTools(): List<QuroTool> {
+        val merged = LinkedHashMap<String, QuroTool>(map)
+        legacy.forEach { (k, v) -> if (!merged.containsKey(k)) merged[k] = v }
+        return merged.values.toList()
     }
 
     /** 绑定 Application Context 并把已持久化的「导入工具」并入运行时注册表（执行 + 下发明细都生效）。 */
@@ -128,6 +253,7 @@ class QuroToolRegistry {
      * 可在 [com.ai.assistance.quro.core.QuroAssistant.ask] 中将
      * `registry.coreSpecs()` 改为 `registry.fullSpecs()` 解锁全部工具（实测 258 个）。
      */
+    @Synchronized
     fun coreSpecs(): List<QuroToolSpec> {
         // 精简核心集：仅保留口语指令最高频、且依赖链最短的动作。
         // 目的——把工具 definitions 的 token 开销压到 ~1,200 以内，
@@ -140,16 +266,25 @@ class QuroToolRegistry {
         // 默认（useFullTools=false）即下发此集；fullSpecs 在其基础上再并入其余高级/小众工具。
         // 注意：菜单（appendCapabilityAwareness）与 tools 字段都由此集生成，二者严格一致，
         // 避免模型选了菜单里有、字段里没有的工具而报「未知工具」。
+        // 2026-11-11：已合体降级的散装旧名不再列白名单（列了也不会生成工具，反而误导）。
+        // 8 族合体名与更早的合体名统一由末尾 QuroUnifiedToolNames.ALL 并入。
         val coreNames = setOf(
             // 基础
             "get_current_time", "get_device_info", "calculate",
             "get_battery", "get_wifi_info", "get_network_info", "get_sensors", "vibrate",
-            "get_clipboard", "set_clipboard",
+            // 🔴 2026-11-07 修复：16 族工具合体后，合体工具的注册名从未补进 coreNames，
+            // 而 coreSpecs() 是默认配置下 tools 字段的唯一来源（filter { it.name in coreNames }）——
+            // 缺名 = 模型完全看不到该工具（剪贴板/列目录/写文件/闹钟/定时任务/设备开关/弹窗全失效）。
+            // 白名单「只增不删」零风险：残留的退役名不会凭空产生工具。
+            "clipboard", "list_dir", "file_write", "alarm_clock", "task_schedule",
+            "device_control", "visual_popup",
             // 应用管理
-            "list_installed_apps", "launch_app", "search_and_launch_app", "get_package_name",
+            "list_installed_apps", "launch_app", "get_package_name",
             "list_app_functions", "invoke_app_function",
             // 通知 / 蓝牙 / 手电（注意：真实注册名是 get_active_notifications，coreNames 必须与之一致，否则工具会被静默丢弃）
-            "get_active_notifications", "get_bluetooth_status", "toggle_flashlight",
+            "get_active_notifications", "get_bluetooth_status",
+            // 相机能力补充（能力查询/录像；拍照已并入 screen(action=photo)）
+            "get_camera_capabilities", "capture_video",
             // 通信
             "read_sms", "send_sms", "read_contacts",
             // Intent / 系统广播（唤起其他 App 的 Activity/Service、发系统广播）
@@ -173,7 +308,6 @@ class QuroToolRegistry {
             // 对话框内 GitHub 搜索引擎（仓库/代码/Issue/用户）
             "github_search",
             // 屏幕捕获授权（AI 主动发起 MediaProjection 系统授权，无需手动长按开关）
-            "enable_screen_capture",
             // 代码执行
             "run_code",
             // SandboxPackage 完整脚本运行时（JS/TS + Tools.* 宿主 API）+ ToolPkg 脚本包 + 项目模板
@@ -181,7 +315,12 @@ class QuroToolRegistry {
             // 广义 IDE 集成（图形/视频/音频/3D/游戏/低代码/代码 IDE）
             "creative_studio",
             // 终端（应用沙盒内 PTY / shell，免权限，无 root/Shizuku）
-            "terminal", "quroterm_exec",   // 合并后的统一终端工具（应用内 proot+Ubuntu / 设备 shell）
+            // 🔴 `termux` 必须在 coreNames 里：coreSpecs() 是**下发给模型的 tools 字段的唯一来源**
+            // （注释已说明菜单与 tools 字段同源）。此前只有 `terminal`，于是 `termux` 工具
+            // 从未出现在 tools 里 —— 模型连看都看不到，表现就是「怎么提示都不会用 pkg」。
+            // 两者是**两套环境**，不是替代关系：terminal=proot Ubuntu（apt），termux=官方 bootstrap（pkg）。
+            "terminal", "termux", 
+            // 合并后的统一终端工具（应用内 proot+Ubuntu / 设备 shell / Termux 原生）
             // TTS
             "speak", "stop_speak",
             // 闹钟
@@ -189,11 +328,8 @@ class QuroToolRegistry {
             // 定时任务/自动化提醒
             "schedule_task", "list_scheduled_tasks", "delete_scheduled_task",
             // 记忆库
-            "memory_save", "memory_list", "memory_search", "memory_delete",
             // AI 经验闭环（自我进化：报错/方案/工具模式/版本差异 的沉淀与复用）
-            "experience_log", "experience_query", "experience_correct", "experience_version_check",
             // 文件知识库（Path ②）
-            "knowledge_search", "knowledge_add", "knowledge_manage", "knowledge_rag_search",
             // 文档生成（aiWPS：本地生成 WPS / Office 兼容 .docx/.xlsx/.pptx，零外部依赖）
             "aiwps_create",
             // CodeCanvas 出图后端（外部 FastAPI 渲染服务）：确定性渲染，同样输入永远出同样的图，
@@ -228,46 +364,33 @@ class QuroToolRegistry {
             // 节点编辑器：AI 直接读写节点流工程（与工具中心面板共享 studio/flow/*.qne，面板打开自动恢复）
             "node_editor",
             // 工作流引擎 AI 侧调用入口：创建/点燃/查询运行（缺口清单 · 可实现项）
-            "wf_create", "wf_trigger", "wf_run_status",
             // MCP 客户端：AI 调用外部 MCP 服务器工具（#402）
-            "mcp_servers", "mcp_list_tools", "mcp_call", "mcp_deploy", "mcp_undeploy", "mcp_list_local",
             // MCP-ACI 桥接：通过 ACI 调用外部 MCP 服务器工具
-            "mcp_aci_list", "mcp_aci_call", "mcp_aci_bridge",
             // 第三方服务授权保险库
-            "auth_service_add", "auth_service_list", "auth_service_remove",
             // CMS v2 能力模块 + 特权通道自查
-            "cms_list", "cms_call", "cms_status", "cms_logs", "cms_result", "cms_run_dag", "cms_deploy_terminal", "cms_undeploy_terminal", "priv_status", "cms_engine_status",
             // ACI（Agent Capability Interface）：AI 作为控制方调用第三方 App 暴露的能力（发现 + 调用）
-            "aci_list", "aci_call",
-            // 工作区 AI 工具：AI 直接读写 ZorvAI 自己的 QuroWorkspace（与构建台 ACI 协作写码→编译）
-            "workspace_write", "workspace_read", "workspace_list",
+            // 工作区统一入口 workspace 由 QuroUnifiedToolNames.ALL 并入；
+            // 这里不再列已退役的散装名，避免白名单里出现注册表不存在的死名字。
             // 构建台：端侧 APK 构建（Java → DEX → APK，AI 可真正触发编译打包，与 ui_open_build 互补）
             "build_apk",
             // 构建台：导出产物（构建台 UI 的导出是文件选择器、AI 用不了，本工具替代它把 APK 导出到可访问位置）
             "export_apk",
             // L1 无障碍控屏（CapOS 通道）
-            "read_screen", "get_foreground_app", "get_screen_state",
-            "tap_screen", "swipe_screen", "input_text", "scroll_screen", "global_action",
             // AI 智能体键盘（Agent IME）：把文本直接打字进聚焦输入框（需启用并切到『Zorv AI 键盘』）
-            "ai_type_text", "ai_press_enter", "ai_press_send",
             // 媒体：百分百开源本地音乐 / 视频播放器（后台可用，对话框显示播放卡片）
             "local_music_player", "local_video_player", "list_media", "music_play",
             // 真实执行链路（L1-L4 CapOS 通道已恢复 v115，L5 Linux v116 恢复）：
-            // L2: Shizuku ADB 级 IPC（shizuku_exec/freeze_app/install_app/shizuku_root_exec/shizuku_status）
-            // L3: 设备管理员（lock_screen/device_admin_status/set_camera_disabled）
-            // L4: ROOT 执行（root_exec/root_status）
+            // L2: Shizuku ADB 级 IPC（统一走 shizuku 的 exec/freeze/install/root_exec/status）
+            // L3: 设备管理员（统一走 permissions 的 lock/status/camera）
+            // L4: ROOT 执行（统一走 root 的 exec/status）
             // L5: 应用内 Linux 环境（linux_run/linux_install/linux_start/linux_stop/linux_status）
             // 说明：L2-L5 默认进核心集（AI 默认可调用），运行时由系统权限授予 / 资产可用性再把关；
             // 若仍想收紧，可在设置关闭「完整工具集」或调整下方 coreNames。
-            "shizuku_exec", "shizuku_root_exec", "freeze_app", "install_app", "shizuku_status",
-            "lock_screen", "device_admin_status", "set_camera_disabled",
-            "root_exec", "root_status",
-            "linux_run", "linux_install", "linux_start", "linux_stop", "linux_status",
             // terminal_run/terminal_exec 为应用沙盒内免权限 shell（Runtime.exec /system/bin/sh）
             // 流体云（OPPO Fluid Cloud）：状态栏胶囊和卡片显示
             "fluid_cloud_notify",
             // 隔离沙箱 + 私有数据库只读查询（应用内免权限）
-            "sandbox", "private_db",
+            "sandbox",
             // KaleidoBox 工具包运行器：进程内 JVM / Dex 引擎运行 Kotlin/Java 工具包（list/install/invoke）
             "kaleidobox",
             // ★ APK 级插件框架总控（唯一入口）：列/装/卸/重载插件 + 查看与调用插件贡献的 AI 工具
@@ -284,14 +407,13 @@ class QuroToolRegistry {
             // Dim4 媒体
             "ffmpeg",
             // Dim7 终端增强
-            "tmux", "terminal_keys",
             // Dim5 文件与编辑补全：Git 集成 + 语法检查
             "git", "syntax_check",
             // 自动化集成：Tasker 双向（#39）
             "tasker",
-            // 宿主技能库管理：让 AI 可列举 / 启用 / 禁用用户技能（issue #17 问题 3）
-            "skill_list", "skill_enable", "skill_disable",
-        ) + uiActionToolNames() // 并入「UI 动作工具」：对话框界面/弹层/开关 → AI 可调用（见 QuroToolsUiActions）
+            // 宿主技能库管理：AI 只可列举技能（具体用哪个由用户在对话框选择后随消息发送）
+            "skill_list",
+        ) + QuroUnifiedToolNames.ALL + uiActionToolNames() // 并入合体工具与「UI 动作工具」：对话框界面/弹层/开关 → AI 可调用（见 QuroToolsUiActions）
         val base = map.values.filter { it.name in coreNames }.map {
             QuroToolSpec(it.name, it.description, it.parametersJson)
         }
@@ -307,6 +429,7 @@ class QuroToolRegistry {
     }
 
     /** 完整工具规格（全部内置工具 + 技能工具）。仅在 API 代理确认支持时使用（见 coreSpecs 说明）。 */
+    @Synchronized
     fun fullSpecs(): List<QuroToolSpec> = guardSpecs(specs().plus(skillSpecs()))
 
     /**
@@ -338,7 +461,16 @@ class QuroToolRegistry {
                     "原因：上游会整段拒收 tools 数组（=所有工具调用一起失效）。请在注册处修正名字。",
             )
         }
-        return legal
+        //
+        // 目的：活动流里每条工具调用要显示一句**用户可读**的意图描述
+        // （如「探测本地 MCP 端点」），而不是内部实现名。终端命令现在统一走 terminal 的 action。
+        // 做法：给工具 schema 追加一个可选字符串参数 display_intent，
+        // 并在描述里写明写法要求；模型调用时会自己填这句话，UI 直接显示。
+        //
+        // 为什么放在 guardSpecs 而不是各处构造：这里**所有下发路径的唯一收口**
+        // （coreSpecs / fullSpecs / specs / skillSpecs 都过它），
+        // 放这里才能保证「下发的工具」与「UI 能显示意图」永远一致。
+        return legal.map { QuroToolSpecGuard.withDisplayIntent(it) }
     }
 
     /**
@@ -399,15 +531,51 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
             "get_current_time", "get_device_info", "get_battery",
             "get_wifi_info", "get_network_info", "get_sensors",
             "calculate",
-            "file_info", "find_files",
+            "file_info", "list_dir", "file_read",
             "get_package_name", "get_active_notifications", "get_bluetooth_status",
             "root_status", "shizuku_status",
         )
+
+        /**
+         * 一轮里**串行**工具调用的总预算上限。
+         *
+         * 为什么要有：单个工具默认 60s，模型一次给 6 个写操作 = 最坏 6 分钟无反馈，
+         * 用户体感就是「卡死」然后只能点停止。取 3 分钟：够跑几次真实的
+         * `pkg install` / 大文件操作，又不会让一轮对话无限期占着。
+         *
+         * 有工具显式声明了更长的 `execTimeoutMs`（如 harness 的 3600s）时，
+         * 本上限对那一轮**不生效**（改按各工具预算之和），否则会把长任务误杀。
+         */
+        const val MAX_ROUND_BUDGET_MS: Long = 180_000L
     }
 
+    // 派发表必须含降级为内部实现的旧名：历史会话、工作流、能力目录里按原名发起的
+    // 调用经 engine.execute 时仍要能命中，且必须走完整治理（审批/权限/超时）。
     private val droidMcp: DroidMcp = DroidMcp.builder()
-        .addTools(registry.all().map { it.toMcpTool(this) })
+        .addTools(registry.executableTools().map { it.toMcpTool(this) })
         .build()
+
+    /**
+     * 本次调用的治理对象。合体工具会在内部转调多个旧实现，
+     * 只按外层名判定会让危险动作绕开审批、权限与超时预算。
+     */
+    private fun governanceTargets(call: QuroToolCall): List<Pair<String, String>> {
+        val declared = runCatching {
+            (registry.get(call.name) as? QuroToolDelegation)?.governedCalls(call.arguments)
+        }.getOrNull().orEmpty().filter { it.first.isNotBlank() }
+        return declared.ifEmpty { listOf(call.name to call.arguments) }
+    }
+
+    /** 执行预算：普通工具取自身声明；合体工具按内部串行的真实子实现累加。 */
+    private fun execBudgetFor(call: QuroToolCall): Long {
+        val own = runCatching { registry.get(call.name)?.execTimeoutMs(call.arguments) }
+            .getOrNull() ?: TOOL_EXEC_TIMEOUT_MS
+        val targets = governanceTargets(call)
+        if (targets.size == 1 && targets[0].first == call.name) return own
+        return targets.sumOf { (name, args) ->
+            runCatching { registry.get(name)?.execTimeoutMs(args) }.getOrNull() ?: TOOL_EXEC_TIMEOUT_MS
+        }.coerceAtLeast(own)
+    }
 
     internal fun getContext(): Context? = appContext
 
@@ -420,6 +588,24 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
     /** 按 LLM 返回的 tool_calls 逐一执行（经 droid-mcp 引擎派发）。 */
     /** 统一闭环执行器：把"感知-判断-执行-反馈-校验-修正"闭环推广到所有工具调用。 */
     private val closedLoop = ClosedLoopExecutor()
+
+    init {
+        // #496：harness（DeepSeek Harness 派活）专属失败策略。
+        // 全局 TIMEOUT 现在已是「首档即升级」（见 FailurePolicy.DEFAULT_TABLE —— 超时重试同参数
+        // 只会再超时，把「卡」放大成「长时间卡」）。这里仍显式保留 harness 的覆写，原因不同：
+        // harness 超时要**如实交还模型**，不能重派（每次重派都新建引擎会话重复派同一个任务，
+        // 用户侧看到「活被干了多遍、过程和结果却回不来」）。两条规则独立成立，
+        // 别因为全局表改了就把这段删掉，否则将来全局回退时 harness 会静默复活旧行为。
+        FailurePolicyRegistry.register(
+            ScenarioFailurePolicy(
+                scenario = "harness",
+                table = DEFAULT_TABLE + mapOf(
+                    FailureType.TIMEOUT to listOf(RecoveryAction.ESCALATE),
+                    FailureType.TRANSPORT to listOf(RecoveryAction.ESCALATE),
+                ),
+            ),
+        )
+    }
 
     /**
      * 按 LLM 返回的 tool_calls 逐一执行（经闭环执行器派发）。
@@ -461,7 +647,30 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
         }
 
         // 有副作用的先按原顺序跑完（顺序必须与模型给出的调用序一致）。
-        for (i in serial) results[i] = runOne(context, calls[i])
+        //
+        // 🔴 整轮预算（「调用工具会卡」的直接成因之一）：
+        // 串行调用每个默认 60s，模型一次给出 6 个写操作，最坏就是 6 分钟。
+        // 全程没有任何异常、进度条也一直在转 —— 用户侧看到的就是「卡住了」。
+        // 这里给整轮一个上限：超出的调用**不执行**，直接按超时回喂，模型据此收敛成分步执行。
+        // 单个调用不设这层限制（交给它自己的 execTimeoutMs，长跑工具如 harness 声明了 3600s）。
+        val roundDeadline =
+            if (serial.size <= 1) Long.MAX_VALUE
+            else System.currentTimeMillis() + roundBudgetMs(calls, serial)
+        for (i in serial) {
+            val left = roundDeadline - System.currentTimeMillis()
+            results[i] = if (roundDeadline != Long.MAX_VALUE && left <= 0L) {
+                QuroToolResult.Failed(
+                    "tool_round_budget",
+                    QuroToolFeedback.compose(
+                        calls[i].name,
+                        "本轮工具执行总时长已到上限（${MAX_ROUND_BUDGET_MS / 1000}s），该调用未执行。" +
+                            "请分步重试：一次只做一步，做完看结果再继续。",
+                    ),
+                )
+            } else {
+                runOne(context, calls[i])
+            }
+        }
         // 只读的并发跑；协程里 try/catch 兜底，绝不让一个失败带走整批。
         if (parallel.size > 1) {
             coroutineScope {
@@ -490,11 +699,90 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
     }
 
     /**
+     * 本轮串行调用的总预算（毫秒）。
+     *
+     * 规则（刻意保守）：
+     *  · 只有一个串行调用 → 不受整轮限制，交给它自己的 `execTimeoutMs`；
+     *  · 有工具声明了超过默认值的长超时 → 按各工具预算之和，**不封顶**（避免误杀长任务）；
+     *  · 其余情况 → 求和后封顶到 [MAX_ROUND_BUDGET_MS]。
+     */
+    private fun roundBudgetMs(calls: List<QuroToolCall>, serial: List<Int>): Long {
+        var sum = 0L
+        var anyLong = false
+        for (i in serial) {
+            val budget = execBudgetFor(calls[i])
+            if (budget > TOOL_EXEC_TIMEOUT_MS) anyLong = true
+            sum += budget
+        }
+        return if (anyLong) sum else sum.coerceAtMost(MAX_ROUND_BUDGET_MS)
+    }
+
+    /**
      * 单个调用走完整闭环。
      * 抽出来是为了让「串行分支」与「并发分支」复用同一段逻辑，避免两条路径行为漂移。
      */
-    private suspend fun runOne(context: Context, call: QuroToolCall): QuroToolResult =
-        closedLoop.dispatch(
+    private suspend fun runOne(context: Context, call: QuroToolCall): QuroToolResult {
+        // ── 审批拦截：危险/高副作用工具在执行前挂起等用户拍板 ──
+        // 只有「本会话 / 总是允许」之外的调用才真正弹卡；已记住允许的免问。
+        // 🔴 通道开关直通（2026-11-04 用户实测：特权已开「允许」还弹审批卡）：
+        //    权限面板的 CMS / 特权开关此前只管 CMS broker / 特权管理器那道关卡，
+        //    这道审批卡是独立的第二道门 —— 开关=允许时照样弹。现在反向也接上：
+        //    工具所属通道开关为 ALLOW → 直接免卡放行；DENY → 直接拒，不弹卡。
+        // 治理对象按真实目标展开：合体工具一次调用会在内部执行多个旧实现，
+        // 只按外层名判定的话，shell/包管理/部署这类危险动作会整体绕开审批。
+        val targets = governanceTargets(call)
+        // 🔴 特权=允许 = 全局信任；通道 DENY 仍优先拦截（见各分支）。
+        val privTrustAll = com.ai.assistance.quro.core.policy.QuroPolicyStore.trustAll(context)
+        for ((targetName, targetArgs) in targets) {
+            val channel = ApprovalPolicy.channelFor(targetName)
+            val channelAllows = when (channel) {
+                com.ai.assistance.quro.core.chat.ApprovalChannel.CMS ->
+                    com.ai.assistance.quro.core.policy.QuroPolicyStore.getCms(context) ==
+                        com.ai.assistance.quro.core.policy.QuroPolicy.ALLOW
+                com.ai.assistance.quro.core.chat.ApprovalChannel.PRIV ->
+                    com.ai.assistance.quro.core.policy.QuroPolicyStore.getPriv(context) ==
+                        com.ai.assistance.quro.core.policy.QuroPolicy.ALLOW
+                null -> false
+            }
+            val channelDenies = when (channel) {
+                com.ai.assistance.quro.core.chat.ApprovalChannel.CMS ->
+                    com.ai.assistance.quro.core.policy.QuroPolicyStore.getCms(context) ==
+                        com.ai.assistance.quro.core.policy.QuroPolicy.DENY
+                com.ai.assistance.quro.core.chat.ApprovalChannel.PRIV ->
+                    com.ai.assistance.quro.core.policy.QuroPolicyStore.getPriv(context) ==
+                        com.ai.assistance.quro.core.policy.QuroPolicy.DENY
+                null -> false
+            }
+            if (channelDenies) {
+                return QuroToolResult.Failed(
+                    "approval_denied",
+                    "权限面板已把该通道设为「禁止」：${ApprovalPolicy.labelFor(targetName)}",
+                )
+            }
+            val declared = registry.get(targetName)?.requiresApproval ?: false
+            if (!privTrustAll &&
+                channelAllows.not() &&
+                ApprovalPolicy.needsApproval(targetName, targetArgs, declared) &&
+                !ApprovalMemory.isAllowed(targetName)
+            ) {
+                val request = ApprovalRequest(
+                    id = "approval_${System.currentTimeMillis()}_${targetName.hashCode()}",
+                    toolName = targetName,
+                    toolLabel = ApprovalPolicy.labelFor(targetName),
+                    summary = "即将执行「${ApprovalPolicy.labelFor(targetName)}」",
+                    reason = null,
+                    facts = ApprovalPolicy.factsFor(targetName, targetArgs),
+                    risk = registry.get(targetName)?.risk,
+                )
+                val denial = ApprovalGate.awaitDecision(request)
+                if (denial != null) {
+                    // 拒绝/超时：短路，工具不执行，把审查说明回喂给模型。
+                    return QuroToolResult.Failed("approval_denied", denial)
+                }
+                // 允许：按用户选的粒度记住，后续同类调用免问。
+            }
+        }
+        return closedLoop.dispatch(
             context = context,
             scenario = scenarioFor(call),
             name = call.name,
@@ -507,6 +795,7 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
                 correctionHint(call, failure) != null
             },
         ).toToolResult(call.name, call)
+    }
 
     /**
      * 该调用是否可并发。
@@ -561,6 +850,10 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
     private fun scenarioFor(call: QuroToolCall): String = when {
         call.name.startsWith("skill__") -> "skill"
         call.name.startsWith("plugin__") -> "plugin"
+        // #496：harness 派活是长跑任务（默认 600s 预算），超时/传输失败时
+        // 绝不能被默认策略原样重跑（每次重跑都会新建引擎会话重复派同一任务，
+        // 表现为「活被干了好几遍」）。专属策略见 QuroToolEngine 的 init 块。
+        call.name == "harness" -> "harness"
         else -> "tool"
     }
 
@@ -627,7 +920,11 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
         val tool = registry.get(call.name)
         if (tool == null) return ExecResult.Terminal(FailureType.UNKNOWN, "未知工具: ${call.name}")
         // 危险权限前置申请：工具运行在 Application Context 上无法弹框，交由 Activity 注入的网关处理。
-        val perms = tool.requiredPermissions
+        // 合体工具内部转调的旧实现也要一并计入，否则授权（如截图、录音）会被跳过。
+        val targets = governanceTargets(call)
+        val perms = (tool.requiredPermissions + targets.flatMap { (n, _) ->
+            registry.get(n)?.requiredPermissions.orEmpty()
+        }).distinct()
         if (perms.isNotEmpty() && !QuroPermissionHolder.isGranted(context, perms)) {
             val requester = QuroPermissionHolder.requester
             if (requester != null) {
@@ -664,8 +961,11 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
         // **本 withTimeout 超时**）在取消方线程上强杀在册进程。
         // 此前取消与超时都只能干等 `Process.waitFor` 自己返回 —— proot 里跑个
         // apt install 一等就是一分多钟，用户点停止毫无反应，根因就在这里。
+        // #496：执行预算由工具自己按参数声明（长跑工具如 harness 可到 3600s）。
+        // 60s 默认值保持不变，未 override 的工具行为与此前完全一致。
+        val execBudgetMs = execBudgetFor(call)
         val execResult = runCatching {
-            withTimeout(TOOL_EXEC_TIMEOUT_MS) {
+            withTimeout(execBudgetMs) {
                 val run = QuroToolProcesses.beginRun(coroutineContext[Job])
                 try {
                     droidMcp.callTool(call.name, argsMap)
@@ -675,10 +975,10 @@ class QuroToolEngine(private val registry: QuroToolRegistry) {
             }
         }.getOrElse { e ->
             if (e is kotlinx.coroutines.TimeoutCancellationException) {
-                android.util.Log.e("QuroToolEngine", "工具「${call.name}」执行超时（${TOOL_EXEC_TIMEOUT_MS}ms），已强杀派生进程")
+                android.util.Log.e("QuroToolEngine", "工具「${call.name}」执行超时（${execBudgetMs}ms），已强杀派生进程")
                 return ExecResult.Failed(
                     FailureType.TIMEOUT,
-                    "工具执行超时（超过60秒），已自动终止。如需执行长时间任务，请分步操作。",
+                    "工具执行超时（超过${execBudgetMs / 1000}秒），已自动终止。如需执行长时间任务，请分步操作或调大该工具的超时参数。",
                 )
             }
             // 🔴 用户停止（父 job 取消）不是「工具失败」：绝不当成错误结果回灌给模型

@@ -3,6 +3,7 @@ package com.ai.assistance.quro.ui.chat
 import com.ai.assistance.quro.core.QuroMessage
 import com.ai.assistance.quro.core.canvas.Aip
 import com.ai.assistance.quro.core.cards.CardFence
+import com.ai.assistance.quro.core.cards.QuroChatCard
 import com.ai.assistance.quro.core.cards.serializeCard
 import com.ai.assistance.quro.core.policy.QuroPolicy
 import com.ai.assistance.quro.core.tools.QuroVoiceStyle
@@ -146,7 +147,11 @@ object WebUiProjection {
             .put("timeText", chatTimeText(m.createdAt))
 
         // ── 思考 ──
+        // 🔴 补齐耗时投影：WebUI 的状态行要显示「思考了 Ns」
+        //    （reasoning_done_for 事件名）。此前只投 reasoning、不投 thinkMs，前端永远
+        //    拿不到时长，只能退化成「思考过程 · N步」这种无意义计数徽章。
         m.reasoning?.takeIf { it.isNotBlank() }?.let { o.put("reasoning", it) }
+        if (m.thinkDurationMs > 0) o.put("thinkMs", m.thinkDurationMs)
 
         // ── 正文块 + 富组件卡片：与原生同一个解析入口，不重写 ──
         val raw = m.content.takeIf { it.isNotBlank() }
@@ -158,7 +163,26 @@ object WebUiProjection {
         val extracted = clean?.let { runCatching { extractInlineComponents(it) }.getOrNull() }
         blockList(extracted?.first ?: clean).let { if (it.length() > 0) o.put("blocks", it) }
         val inlineCards = extracted?.second.orEmpty()
-        val allCards = m.cards + inlineCards
+        // 🔴 可视化小卡片（独立分类）：原生侧把 `visual_card` 工具调用抽成内联 VisualMiniCard，
+        //    投影必须同样抽成卡片，否则网页端只会看到一坨工具参数 JSON（旧版「小卡片写不出来」的表现之一）。
+        val widgetCards = m.toolCalls.orEmpty().mapNotNull { tc ->
+            if (tc.name != "visual_card") return@mapNotNull null
+            val o = runCatching { JSONObject(tc.arguments) }.getOrNull() ?: return@mapNotNull null
+            val html = o.optString("html", "").trim()
+            if (html.isEmpty()) return@mapNotNull null
+            runCatching {
+                QuroChatCard.VisualMiniCard(
+                    id = "vc_" + (tc.id ?: o.optString("title", "card").hashCode().toString()),
+                    title = o.optString("title", "可视化小卡").ifBlank { "可视化小卡" },
+                    subtitle = o.optString("subtitle", ""),
+                    emoji = o.optString("emoji", ""),
+                    accent = o.optString("accent", ""),
+                    html = html,
+                    height = o.optInt("height", 0),
+                )
+            }.getOrNull()
+        }
+        val allCards = m.cards + inlineCards + widgetCards
         if (allCards.isNotEmpty()) {
             val arr = JSONArray()
             allCards.forEach { c -> runCatching { arr.put(serializeCard(c)) } }
@@ -167,20 +191,46 @@ object WebUiProjection {
 
         // ── 工具调用（原生是「N 工具」胶囊，投影投同样的条目）──
         m.toolCalls?.takeIf { it.isNotEmpty() }?.let { calls ->
-            val arr = JSONArray()
+            // 与原生同一口径：按 toolCallId 归组，占位行与结果行合并，重复执行折叠成 ×N。
+            val grouped = LinkedHashMap<String, JSONObject>()
             calls.forEach { tc ->
-                // 🔴 互动UI界面不是「一次工具调用」：原生侧把它抽成界面块内联渲染，
-                //   投影必须同样处理，否则网页会多出一行原始 JSON 参数
-                //   —— 那正是「卡片方式」的残留观感，用户已明确否定。
+                // 互动UI界面与可视化小卡片已抽成内联界面/卡片，不再算作一行工具调用。
                 if (tc.name == ZX_TOOL) return@forEach
-                arr.put(
-                    JSONObject()
+                if (tc.name == "visual_card") return@forEach
+                // 与原生同一归组键：toolCallId 每轮不同，按动作签名才能真正折叠重复执行。
+                val key = "${tc.name}|${tc.arguments}"
+                val result = tc.result?.takeIf { it.isNotBlank() }
+                val prev = grouped[key]
+                if (prev == null) {
+                    val history = JSONArray()
+                    result?.let { history.put(it) }
+                    grouped[key] = JSONObject()
+                        .put("id", key)
                         .put("name", tc.name)
                         .put("arguments", tc.arguments)
-                        .put("result", tc.result ?: JSONObject.NULL)
+                        .put("result", result ?: JSONObject.NULL)
+                        .put("resultHistory", history)
                         .put("durationMs", tc.durationMs)
-                )
+                        .put("repeatCount", 1)
+                } else {
+                    val history = prev.optJSONArray("resultHistory")
+                        ?: JSONArray().also { prev.put("resultHistory", it) }
+                    if (history.length() == 0 && result != null) {
+                        // 占位 → 结果：原地替换，不新增一行
+                        history.put(result)
+                        prev.put("result", result).put("durationMs", tc.durationMs)
+                    } else if (result != null) {
+                        // 重复执行：折叠计数，但逐次保留结果；耗时取最大而非累加。
+                        history.put(result)
+                        prev.put("repeatCount", prev.optInt("repeatCount", 1) + 1)
+                            .put("result", result)
+                            .put("durationMs", maxOf(prev.optLong("durationMs", 0L), tc.durationMs))
+                    }
+                    // 仍在执行的重复占位：不计数、不追加结果
+                }
             }
+            val arr = JSONArray()
+            grouped.values.forEach { arr.put(it) }
             if (arr.length() > 0) o.put("tools", arr)
         }
 

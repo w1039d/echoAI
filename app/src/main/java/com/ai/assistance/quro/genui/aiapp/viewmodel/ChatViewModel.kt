@@ -1,4 +1,5 @@
 package com.ai.assistance.quro.genui.aiapp.viewmodel
+import com.ai.assistance.quro.core.agent.loop.LoopGuard
 import com.ai.assistance.quro.R
 import com.ai.assistance.quro.util.qstr
 
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.text.Regex
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -303,7 +305,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         // 用户点名 a2ui，但模型没写 ```a2ui 围栏（写成 ```json 或裸 JSON）→ 仍按 A2UI 渲染。
         // 不做这层兜底时 detectChannel 会直接返回 null，整篇 JSON 掉进 GenUI 提取管线，
         // 画布上就又是一屏源码（用户报的「A2UI 还是老样子」有一半是这种情况）。
-        if (forced == "a2ui") a2uiFallback(text)?.let { return it }
+        // 用户没点名、模型却按提示词直接吐 nodes 反引用格式（截图2 实锤形态）时同样兜底：
+        // 它的硬特征是 "nodes":[ 或 "parent":，GenUI DSL 顶层是 root 键，不会误抢。
+        if (forced == "a2ui" || (forced == null &&
+                Regex("\"nodes\"\\s*:\\s*\\[|\"parent\"\\s*:").containsMatchIn(text))
+        ) {
+            a2uiFallback(text)?.let { return it }
+        }
         // 🔴 围栏收集必须容忍「未闭合」（修所有通道一律显示源码）。
         //
         // 旧正则要求结尾也有 ```：模型一旦被 max_tokens 截断、或末尾多打一个反引号，
@@ -465,23 +473,72 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 用户点名 a2ui 时的兜底：```json 围栏或裸 JSON，只要 FlatDoc 认得出就按 A2UI 渲染。
-     * GenUI DSL（带 "properties" 的组件树）不在此列，留给 GenUI 提取管线，避免被误抢。
+     * GenUI DSL（顶层带 "root" 键的组件树）不在此列，留给 GenUI 提取管线，避免被误抢。
      */
     private fun a2uiFallback(text: String): Pair<ChannelPage, String>? {
         val bodies = ArrayList<String>()
         Regex("```(?:json|a2ui|a2ui-json)\\s*\\n?([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
             .findAll(text).forEach { bodies.add(it.groupValues[1].trim()) }
         if (bodies.isEmpty()) {
+            // 模型不写围栏、直接吐裸 JSON（可能带前导废话）：从第一个 { 起截。
+            // 提示词教的 nodes 格式正是这种最常见的形态（截图2 实锤：无围栏裸输出）。
             val s = text.trim()
-            if (s.startsWith("{") || s.startsWith("[")) bodies.add(s)
+            val start = s.indexOfFirst { it == '{' || it == '[' }
+            if (start >= 0) extractBalancedJson(s, start)?.let { bodies.add(it) }
         }
-        for (body in bodies.filter { it.isNotBlank() }.sortedByDescending { it.length }) {
-            if (body.contains("\"properties\"")) continue // GenUI DSL，别抢
+        for (rawBody in bodies.filter { it.isNotBlank() }.sortedByDescending { it.length }) {
+            // 🔴 GenUI DSL 的硬特征是**顶层 root 键**（{root:{...},components:[...]}）。
+            // 旧判断用 contains("properties") 判 GenUI —— 但 nodes 格式每个节点都带
+            // properties 键（{"nodes":[{"id":..,"properties":{...}}]}），于是整份
+            // A2UI 被判成 GenUI 直接跳过 → 用户点名 a2ui 也渲染不出来（主诉根因之一）。
+            if (Regex("\"root\"\\s*:").containsMatchIn(rawBody)) continue // GenUI DSL，别抢
+            // 围栏内可能混了尾附说明、正文里可能带前导废话：定位到第一个 {/[ 再抽配对 JSON
+            val start = rawBody.indexOfFirst { it == '{' || it == '[' }
+            val body = if (start >= 0) (extractBalancedJson(rawBody, start) ?: rawBody) else rawBody
             val doc = FlatDocParser(body, false) ?: continue
             val raw = "```a2ui\n" + body + "\n```"
             return ChannelPage.FlatPage(channelTitle(text, 1) ?: qstr(R.string.qk_00476), doc) to raw
         }
         return null
+    }
+
+    /**
+     * 从 [s] 的 [from] 起抽取一个配对的 JSON 值（对象或数组），容忍前后废话。
+     * 字符串字面量里的括号不计数（转义正确跳过）；被 max_tokens 截断、永远不配对时，
+     * 把剩余部分返回给解析器（FlatDoc 对半截 JSON 有流式容错），截不出东西才返回 null。
+     */
+    private fun extractBalancedJson(s: String, from: Int): String? {
+        if (from >= s.length) return null
+        val open = s[from]
+        val close = when (open) {
+            '{' -> '}'
+            '[' -> ']'
+            else -> return null
+        }
+        var depth = 0
+        var inStr = false
+        var esc = false
+        for (i in from until s.length) {
+            val c = s[i]
+            if (inStr) {
+                if (esc) esc = false
+                else when (c) {
+                    '\\' -> esc = true
+                    '"' -> inStr = false
+                }
+                continue
+            }
+            when (c) {
+                '"' -> inStr = true
+                open, close -> {
+                    if (c == open) depth++ else {
+                        depth--
+                        if (depth == 0) return s.substring(from, i + 1)
+                    }
+                }
+            }
+        }
+        return s.substring(from).trimEnd().ifEmpty { null }
     }
 
     /** 0=html<title> 1=json"title" 2=markdown#标题 */
@@ -868,8 +925,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         // 🔴 锁定非 genui 通道时**不挂** register_component：模型看着工具列表就会想调，
         // 一调就跑回 GenUI 管线（用户选了 markdown/html/a2ui 却被无视的一半现场）。
         val genuiAllowed = forcedChannel == null || forcedChannel == "genui"
-        val tools = brain.toolSpecs(config).map {
-            GenUIToolSpec(name = it.name, description = it.description, parametersJson = it.parametersJson)
+        // 🔴 工具集构造必须切 IO：`brain.toolSpecs()` 内部要读技能库文件 / 记忆库 / 人格库，
+        // 再拼一次 system 提示词（实测 38K 字符）。而本函数跑在 `viewModelScope.launch`
+        // 的**主线程**上 —— 用户侧看到的就是「点发送之后先卡一下才出字」。
+        // 顺带把 system 的真实字符数传下去：之前工具层自己按基线版（38K）算「已用」，
+        // 在 markdown / html 通道下真实 system 很短，却按 38K 扣预算 → 工具被裁到只剩一两个。
+        val tools = withContext(Dispatchers.IO) {
+            val sysChars = buildSystemContent(forcedChannel).length
+            val hostSpecs = brain.toolSpecs(config, sysChars)
+            android.util.Log.i(
+                "GenUITool",
+                "工具集下发：${hostSpecs.size} 个 / " +
+                    "${hostSpecs.sumOf { it.description.length + it.parametersJson.length }} 字符" +
+                    "（system $sysChars 字符，通道 ${forcedChannel ?: "genui"}）"
+            )
+            hostSpecs.map {
+                GenUIToolSpec(name = it.name, description = it.description, parametersJson = it.parametersJson)
+            }
         } + if (genuiAllowed) GenUIToolRegistry.getAllSpecs() else emptyList()
         // 给自校验返修预留轮次额度，避免修到一半被轮次上限掐断
         val maxRounds = getMaxToolCallRounds() + MAX_VERIFY_ITERATIONS
@@ -877,7 +949,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         // 断流续写：genui 输出被截断时自动请求续写，而不是直接落入兜底卡片
         var continuationCount = 0
         var pendingText = ""
-        verifyIteration = 0 // 自校验返修计数：每轮生成重置""
+        verifyIteration = 0 // 自校验返修计数：每轮生成重置
+        // 打转检测：只靠轮次上限兜底（默认 100 + 5 轮）等于「让它转到天荒地老」，
+        // 用户看到的就是「一直在思考、几分钟不动」。这里按「调用签名是否重复」精确识别并当场收尾。
+        val loopGuard = LoopGuard()
 
         while (round < maxRounds) {
             round++
@@ -995,7 +1070,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
                 is GenUILlmResult.ToolCalls -> {
                     // 工具调用 — 执行工具并继续循环
-                    val shouldContinue = handleToolCallsResult(result)
+                    val shouldContinue = handleToolCallsResult(result, loopGuard)
                     if (!shouldContinue) {
                         return
                     }
@@ -1029,6 +1104,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private companion object {
+        /**
+         * 界面按钮直接调工具的超时（毫秒）。
+         *
+         * 取 60s，与宿主 `QuroToolEngine` 的单工具预算保持一致：
+         *  · 界面点按不像对话，用户**正在**等这一个动作的结果，超过一分钟还转圈，
+         *    他只会再点几次 → 写类工具被重复执行（真实副作用）；
+         *  · 也不能太短 —— `web_search` / `bg_screen open` 正常就要 3~15s。
+         */
+        const val UI_TOOL_TIMEOUT_MS = 60_000L
+
         /**
          * 断流续写的最大次数。
          *
@@ -1103,7 +1188,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 判断文本中的 genui 代码块是否未闭合（输出被截断） */
     private fun hasUnclosedGenuiFence(text: String): Boolean {
-        val start = text.lastIndexOf("```genui")
+        // 大小写不敏感：模型写 ```GenUI 时旧实现判不出未闭合（诊断行同源修正）。
+        val start = text.lastIndexOf("```genui", ignoreCase = true)
         if (start < 0) return false
         if (text.indexOf("```", start + 8) >= 0) return false
         // 围栏虽未闭合，但若文本中已存在完整可解析的 JSON（模型重新输出了完整版），无需再续写
@@ -1392,6 +1478,39 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
+        // ── #501/#508：模型只回了短人话（没写任何围栏）→ 只落对话气泡 ──
+        //
+        // 真机症状（2026-10-29 截图×2）：用户在弹窗里选了 markdown / a2ui / html
+        // （或没锁通道、或锁了 genui），模型回一句短人话（"好的，马上写" / 复述压缩
+        // 历史残句）→ 旧代码整篇掉进 GenUI 提取管线 → 五个策略全败 → 画布弹
+        // 「（AI 未返回有效 UI，请重试）」，模型的真实回复被吞个干净。
+        // #501 只覆盖了 forced 非 genui 的态；本轮截图实证 forced=null/genui 同样中招，
+        // 故去掉通道条件——isPlainChatReply 自身已保证 <120 字符、无围栏、无 JSON
+        // 根键，这种文本不可能画出任何界面，气泡是唯一诚实的呈现面。
+        if (GenUiPromptProbe.isPlainChatReply(fullText)) {
+            // 剥折叠提示后再判空：整条都是机器行时给一句中性气泡，
+            // 不再用画布兜底卡冒充「AI 未返回有效 UI」。
+            val reply = ChatHistory.stripFoldNotes(fullText).trim()
+                .ifBlank { "（这一轮没有可显示的文字回复）" }
+            _state.update {
+                it.copy(
+                    isStreaming = false,
+                    streamingText = "",
+                    streamingReasoning = "",
+                    error = null,
+                    // 只落对话气泡：这一轮没有可渲染的通道内容，
+                    // 不拿画布兜底卡打扰用户，也不动上一轮的画布。
+                    conversationHistory = it.conversationHistory + GenUIChatMessage(
+                        role = "assistant",
+                        content = reply,
+                        reasoning = result.reasoning
+                    )
+                )
+            }
+            persistSession()
+            return
+        }
+
         // 策略 1：标准提取（strict：流式已结束，截断 JSON 绝不能进画布）
         var genuiJson = extractGenUIDsl(fullText, strict = true)
 
@@ -1427,7 +1546,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val debugInfo = buildString {
             append("【画布诊断】")
             append("fullText=").append(fullText.length).append("字符")
-            append(" | 含genui围栏=").append(fullText.contains("```genui"))
+            append(" | 含genui围栏=").append(fullText.contains("```genui", ignoreCase = true))
+            append(" | 围栏未闭合=").append(runCatching { hasUnclosedGenuiFence(fullText) }.getOrDefault(false))
             append(" | 含root键=").append(containsRootKey(fullText))
             append(" | root值已开始=").append(hasRootValueStarted(fullText))
             val cleanedLen = runCatching { stripThinkingTags(fullText).length }.getOrDefault(-1)
@@ -1465,6 +1585,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 .replace(stripThinkingTags(fullText), "")
             val openFence = displayText.indexOf("```")
             if (openFence >= 0) displayText = displayText.substring(0, openFence)
+            // #501：折叠提示是机器行，模型复述它也不许上文案卡（真机截图实锤：
+            // 兜底卡的 text 里整条是「[系统折叠提示：…]」）。剥完只剩空白时
+            // 走下面的 ifBlank 占位，不留机器字样。
+            displayText = ChatHistory.stripFoldNotes(displayText)
             displayText = displayText.trim()
             if (incomplete) {
                 displayText = "（这一轮界面生成不完整：回复在输出中途被截断。" +
@@ -1554,8 +1678,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      *
      * @return 是否继续循环（true=继续，false=停止）
      */
-    private suspend fun handleToolCallsResult(result: GenUILlmResult.ToolCalls): Boolean {
+    private suspend fun handleToolCallsResult(result: GenUILlmResult.ToolCalls, guard: LoopGuard): Boolean {
         val content = result.content ?: ""
+
+        // 0. 打转检测：模型反复发起完全相同的调用时，重跑只会烧 token，
+        //    用户侧表现是「一直思考、不出结果」。到阈值就收尾，别让它跑到 100 轮上限。
+        val decision = guard.onRound(result.calls.map { "${it.name}|${it.arguments}" })
+        if (decision == LoopGuard.Decision.Stop) {
+            _state.update {
+                it.copy(
+                    conversationHistory = it.conversationHistory + GenUIChatMessage(
+                        role = "assistant",
+                        content = LoopGuard.STOP_NOTE,
+                    )
+                )
+            }
+            return false
+        }
 
         // 1. 将 assistant 消息加入历史（包含 tool_calls）
         _state.update {
@@ -1571,6 +1710,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
         // 2. 逐个执行工具并添加结果消息
         for (toolCall in result.calls) {
+            // 先落占位记录：界面据此显示「正在调用 <工具>」，否则整段执行期完全静默
+            markToolStarted(toolCall.name, toolCall.arguments)
             val toolResult = executeSingleTool(toolCall)
 
             // 判断是否成功（尝试从 JSON 结果中解析 success 字段）
@@ -1581,20 +1722,27 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 true // 非 JSON 结果默认视为成功
             }
 
-            // 记录工具调用到思考面板
+            // 记录工具调用到思考面板（替换占位，不重复追加）
+            markToolFinished(toolCall.name, toolCall.arguments, toolResult, isSuccess)
             _state.update {
                 it.copy(
-                    toolCallRecords = it.toolCallRecords + ToolCallRecord(
-                        name = toolCall.name,
-                        arguments = toolCall.arguments,
-                        result = toolResult,
-                        isSuccess = isSuccess
-                    ),
                     conversationHistory = it.conversationHistory + GenUIChatMessage(
                         role = "tool",
                         content = toolResult,
                         toolCallId = toolCall.id,
                         toolName = toolCall.name
+                    )
+                )
+            }
+        }
+
+        // 收尾提示放在本轮工具结果**之后**，模型才能读到（含 tool 消息的完整上下文）。
+        if (decision == LoopGuard.Decision.Nudge) {
+            _state.update {
+                it.copy(
+                    conversationHistory = it.conversationHistory + GenUIChatMessage(
+                        role = "system",
+                        content = LoopGuard.NUDGE_PROMPT,
                     )
                 )
             }
@@ -1626,6 +1774,95 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 put("error", "工具执行失败: ${e.message}")
                 put("tool", toolCall.name)
             }.toString()
+        }
+    }
+
+    /**
+     * **界面直接调用工具**（GenUI 的 `call_tool` 动作走这里）。
+     *
+     * 与 [executeSingleTool] 同一条分派（本地 GenUI 工具 → 宿主工具），差别只在收尾：
+     *  · 结果**不写进 conversationHistory**。界面按钮不该篡改对话上下文——
+     *    否则用户点五次「刷新」就凭空多出五轮 tool 消息，下一轮模型看到一堆工具结果却
+     *    不知道是谁让它查的，直接答非所问；
+     *  · 结果只进 [ToolCallRecord]，底部「工具调用」抽屉里能看见，行为可追溯。
+     *
+     * 线程：宿主工具内部已经 [Dispatchers.IO]，但本地工具（register_component）不是，
+     * 所以这里统一切 IO；超时与宿主一致（60s），避免一个卡住的工具把界面按钮
+     * 永远挂在「执行中」。
+     */
+    suspend fun runToolFromUi(name: String, argumentsJson: String): String {
+        if (name.isBlank()) return """{"success":false,"error":"工具名为空"}"""
+        markToolStarted(name, argumentsJson)
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                withTimeout(UI_TOOL_TIMEOUT_MS) {
+                    executeSingleTool(GenUIToolCall(name = name, arguments = argumentsJson))
+                }
+            }.getOrElse { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val why = if (e is kotlinx.coroutines.TimeoutCancellationException) {
+                    "工具执行超时（${UI_TOOL_TIMEOUT_MS / 1000}s）"
+                } else {
+                    "工具执行异常：${e.message}"
+                }
+                """{"success":false,"error":"$why","tool":"$name"}"""
+            }
+        }
+        val ok = !result.contains("\"success\":false")
+        markToolFinished(name, argumentsJson, result, ok)
+        return result
+    }
+
+    /**
+     * 工具执行**前**先落一条占位记录（`result` 为空）。
+     *
+     * 🔴 界面靠 `toolCallRecords.last().result.isBlank()` 判断「正在调用工具」
+     * （[ChatScreen] 的 `PetPhase.TOOL_CALLING`、思考面板的进行中态）。
+     * 此前记录只在执行**后**追加，那个判断永远为 false —— 于是工具跑多久，
+     * 界面就静默多久，用户看到的是「转圈 / 卡住」。这是「调用工具会卡」的体感来源之一，
+     * 与执行器超时策略无关，纯粹是没有进度反馈。
+     */
+    private fun markToolStarted(name: String, arguments: String) {
+        _state.update {
+            it.copy(
+                toolCallRecords = it.toolCallRecords + ToolCallRecord(
+                    name = name,
+                    arguments = arguments,
+                    result = "",
+                ),
+            )
+        }
+    }
+
+    /**
+     * 工具执行**后**把占位记录替换成真实结果。
+     *
+     * 找不到占位就追加（绝不丢结果）—— 并发/中断场景下占位可能已被别的更新覆盖。
+     * 用 `indexOfLast` 在 `update` 的 lambda 内定位，保证与替换是同一次原子更新。
+     */
+    private fun markToolFinished(name: String, arguments: String, result: String, isSuccess: Boolean) {
+        _state.update { st ->
+            val idx = st.toolCallRecords.indexOfLast { it.name == name && it.result.isBlank() }
+            if (idx < 0) {
+                st.copy(
+                    toolCallRecords = st.toolCallRecords + ToolCallRecord(
+                        name = name,
+                        arguments = arguments,
+                        result = result,
+                        isSuccess = isSuccess,
+                    ),
+                )
+            } else {
+                val list = st.toolCallRecords.toMutableList()
+                list[idx] = ToolCallRecord(
+                    name = name,
+                    arguments = arguments,
+                    result = result,
+                    timestamp = list[idx].timestamp,
+                    isSuccess = isSuccess,
+                )
+                st.copy(toolCallRecords = list)
+            }
         }
     }
 
@@ -1967,8 +2204,37 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 (m["animation"] as? kotlinx.serialization.json.JsonPrimitive)?.let { a ->
                     m["animation"] = kotlinx.serialization.json.JsonObject(mapOf("type" to kotlinx.serialization.json.JsonPrimitive(a.content)))
                 }
-                (m["children"] as? kotlinx.serialization.json.JsonArray)?.let { ch ->
-                    m["children"] = kotlinx.serialization.json.JsonArray(ch.filterIsInstance<kotlinx.serialization.json.JsonObject>().map { normalizeEl(it) })
+                // 🔴 children 归一（2026-11-06 根治「卡片空白/子内容丢失」）：
+                //    旧实现 filterIsInstance<JsonObject> 把字符串/数字子项**静默丢弃**，
+                //    「children":["多云","26℃",{...}]」的文字项全部消失 = 卡片大片空白。
+                //    现在全部归一：字符串/数字 → text 节点；对象 → 递归 normalize。
+                val rawChildren: List<kotlinx.serialization.json.JsonElement> = when {
+                    m["children"] is kotlinx.serialization.json.JsonArray ->
+                        (m["children"] as kotlinx.serialization.json.JsonArray).toList()
+                    // 模型写单数 child / 内容 content / 列表 items 时并入
+                    m["child"] is kotlinx.serialization.json.JsonArray ->
+                        (m["child"] as kotlinx.serialization.json.JsonArray).toList()
+                    m["children"] is kotlinx.serialization.json.JsonObject ->
+                        listOf(m["children"] as kotlinx.serialization.json.JsonObject)
+                    m["child"] is kotlinx.serialization.json.JsonObject ->
+                        listOf(m["child"] as kotlinx.serialization.json.JsonObject)
+                    else -> emptyList()
+                }
+                if (rawChildren.isNotEmpty()) {
+                    m.remove("child")
+                    val normalized = rawChildren.map { c ->
+                        when (c) {
+                            is kotlinx.serialization.json.JsonObject -> normalizeEl(c)
+                            is kotlinx.serialization.json.JsonPrimitive -> kotlinx.serialization.json.JsonObject(mapOf(
+                                "type" to kotlinx.serialization.json.JsonPrimitive("text"),
+                                "properties" to kotlinx.serialization.json.JsonObject(mapOf(
+                                    "text" to kotlinx.serialization.json.JsonPrimitive(c.content)
+                                ))
+                            ))
+                            else -> c
+                        }
+                    }
+                    m["children"] = kotlinx.serialization.json.JsonArray(normalized)
                 }
                 (m["events"] as? kotlinx.serialization.json.JsonObject)?.let { ev ->
                     val e2 = ev.toMutableMap()
@@ -2112,8 +2378,20 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun extractFromGenuiFences(source: String, strict: Boolean): String? {
         val genuiRegex = Regex("```(?:genui|gen-ui)\\s*\\n?([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
         val candidates = genuiRegex.findAll(source).map { it.groupValues[1].trim() }
-            .filter { it.startsWith("{") }.sortedByDescending { it.length }.toList()
-        if (candidates.isEmpty()) return null
+            // #508：围栏体不以 { 开头也放行。模型常在围栏首行写语言提示（json）或一句
+            // 引导语，旧实现 filter startsWith("{") 把整块候选丢掉 —— 真机 7088 字符
+            // 那次「有围栏有 root 却无完整候选」的一条实路径。从体内首个 { 切片，
+            // 没有 { 的才淘汰。
+            .map { body -> body.indexOf('{').takeIf { it >= 0 }?.let { body.substring(it) } }
+            .filterNotNull()
+            .sortedByDescending { it.length }.toList()
+        if (candidates.isEmpty()) {
+            // #508：围栏未闭合（输出被 max_tokens 砍断）时闭合正则零匹配。
+            // strict 不抢救（截断 JSON 绝不作为最终结果上画布，交由兜底卡的
+            // 「生成不完整」文案处理）；非 strict 走截断抢救。
+            if (strict) return null
+            return salvageUnclosedGenuiFence(source)
+        }
         // 第一轮：完整候选，最长优先（避免被截断残段抢先）
         candidates.filter { it.endsWith("}") }.forEach { json ->
             acceptCandidate(json, strict)?.let { return it }
@@ -2123,9 +2401,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             candidates.filter { !it.endsWith("}") }.forEach { json ->
                 if (StreamingParser.tryParsePartial(wrapBareNodeTree(json)) != null) return wrapBareNodeTree(json)
             }
+            // #508：闭合围栏全部落选（残缺/校验失败）时，再试未闭合围栏的截断抢救。
+            salvageUnclosedGenuiFence(source)?.let { return it }
         }
         return null
     }
+
+    /**
+     * #508：未闭合 ```genui 围栏的截断抢救（输出被砍断时的最后一捞）。
+     *
+     * 真机实证（2026-10-29 截图）：fullText=7088 字符、围栏与 root 键都在，但围栏
+     * 未闭合 ⇒ 闭合围栏正则零匹配 ⇒ 候选为空 ⇒ 兜底卡「提取全部失败」。
+     * 纯逻辑在 [GenUiPromptProbe.salvageUnclosedGenuiFence]（单测直测它），
+     * strict 调用方（最终结果）不抢救：截断 JSON 绝不作为最终结果上画布。
+     */
+    private fun salvageUnclosedGenuiFence(source: String): String? =
+        GenUiPromptProbe.salvageUnclosedGenuiFence(source)
 
     /** ```json 代码块提取（多轮择优） */
     private fun extractFromJsonFences(source: String, strict: Boolean): String? {
@@ -2581,6 +2872,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         // 先剥离思考标签
         plainText = stripThinkingTags(plainText)
 
+        // #501：折叠提示是机器行，剥完若什么都不剩 → 返回 null（不包卡）。
+        // 真机截图：模型复述「[系统折叠提示：…]」，包成 auto_wrap 文本卡后
+        // 画布上孤零零一行机器字样。
+        plainText = ChatHistory.stripFoldNotes(plainText)
+
         // 如果剥离后没有有意义的文本，返回 null
         if (plainText.isBlank()) return null
 
@@ -2662,25 +2958,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      *
      * 匹配 "root"\s*:  即 root 键后面跟着冒号（可能有空白）。
      * 用于快速过滤掉明显不完整的 JSON（只有 id/title，没有 root）。
+     * 唯一实现在 [GenUiPromptProbe.containsRootKey]（单测直测）。
      */
-    private fun containsRootKey(json: String): Boolean {
-        return Regex(""""root"\s*:""").containsMatchIn(json)
-    }
+    private fun containsRootKey(json: String): Boolean =
+        GenUiPromptProbe.containsRootKey(json)
 
     /**
      * 检查 JSON 中 root 键后面是否已开始有值（至少有 { ）
      *
      * 防止返回 "root": 后面截断的 JSON 给渲染器导致崩溃。
+     * 唯一实现在 [GenUiPromptProbe.hasRootValueStarted]（单测直测）。
      */
-    private fun hasRootValueStarted(json: String): Boolean {
-        val match = Regex(""""root"\s*:""").find(json) ?: return false
-        val afterColon = match.range.last + 1
-        for (i in afterColon until json.length) {
-            val c = json[i]
-            if (!c.isWhitespace()) return c == '{'
-        }
-        return false
-    }
+    private fun hasRootValueStarted(json: String): Boolean =
+        GenUiPromptProbe.hasRootValueStarted(json)
 
     /**
      * 修复 "root": 后无值（直接跟 } 或 EOF）的非法 JSON

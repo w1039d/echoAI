@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Mic
@@ -60,6 +61,7 @@ fun QuroVoiceSettingsScreen(
 
     var emotionEnabled by remember { mutableStateOf(QuroVoiceFeaturePrefs.getEmotionTagsEnabled(ctx)) }
     var voiceColorRouting by remember { mutableStateOf(QuroVoiceFeaturePrefs.getVoiceColorRoutingEnabled(ctx)) }
+    var petMode by remember { mutableStateOf(QuroVoiceFeaturePrefs.getVoiceBallPet(ctx)) }
 
     val cs = MaterialTheme.colorScheme
 
@@ -319,6 +321,28 @@ fun QuroVoiceSettingsScreen(
             }
 
             Spacer(Modifier.height(12.dp))
+
+            // ── 08 桌面宠物 ────────────────────────────────────────────────
+            ChapterLabel("08", "桌面宠物")
+            SetGroup {
+                Column {
+                    SetRow(
+                        icon = Icons.Filled.Favorite,
+                        name = "桌面宠物模式",
+                        sub = "语音球与桌宠共用同一形象与状态，思考/工具调用/回复实时同步",
+                        checked = petMode,
+                        onToggle = { petMode = !petMode; QuroVoiceFeaturePrefs.setVoiceBallPet(ctx, petMode) },
+                    )
+                    if (petMode) {
+                        HorizontalDivider()
+                        Text(
+                            "使用「宠物设置」里选中的形象（含已安装的宠物包）。若桌面宠物已开启，语音状态会同步到桌宠，桌面不会出现两只宠物。",
+                            style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

@@ -57,6 +57,9 @@ class AnsiTerminalEmulator(
         private const val TAG = "AnsiTerminalEmulator"
         private const val TAB_SIZE = 8
 
+        /** 历史滚动缓冲上限（行）。与 Termux 默认 transcript-rows=5000 一致。 */
+        const val MAX_TRANSCRIPT_ROWS = 5000
+
         // East Asian Wide / Fullwidth 的常见 UnicodeBlock 集合（用于 wcwidth 判定）
         private val wideBlocks: Set<Character.UnicodeBlock> = setOf(
             Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS,
@@ -108,6 +111,11 @@ class AnsiTerminalEmulator(
     // 屏幕缓冲区
     private var screenBuffer: Array<Array<TerminalChar>> = 
         Array(screenHeight) { Array(screenWidth) { TerminalChar() } }
+    
+    // 🔴 滚动历史缓冲（transcript）：终端输出超过一屏时，被滚动出屏幕的行
+    // 保存在这里，用户可回看历史输出。旧实现直接把最旧行覆盖丢弃，历史内容
+    // 永久丢失，滚动只能看到当前屏——这是终端「壳」的核心缺陷。
+    private val transcript: MutableList<Array<TerminalChar>> = mutableListOf()
     
     // 备用屏幕缓冲区（用于全屏应用如 vim）
     private var altScreenBuffer: Array<Array<TerminalChar>>? = null
@@ -460,8 +468,48 @@ class AnsiTerminalEmulator(
                     25 -> cursorVisible = enable // DECTCEM - 光标可见性
                     1049 -> toggleAltScreen(enable) // 备用屏幕缓冲区
                     2004 -> {} // Bracketed paste mode
+                    // 🔴 2026-10-30（对照 AOSP Terminal 的 touch→mouse 实现补齐）：xterm 鼠标上报模式。
+                    // 没有任何一个移动端终端能靠硬件鼠标，所以这些模式原本没人关心；但 vim/htop/less
+                    // 打开鼠标后，**两指滑动要变成滚轮、长按拖动要变成鼠标拖拽**，全依赖这里记住
+                    // 应用到底要不要鼠标事件、以及要哪种编码。
+                    //   1000 = 只上报按下/抬起；1002 = 再加上拖动；1003 = 连纯移动也上报
+                    1000, 1002, 1003 -> mouseTracking = if (enable) param else 0
+                    // 1006 = SGR 编码（现代默认）；1005 = UTF-8 编码，这里同样按 SGR 发（应用都认）
+                    1005, 1006 -> mouseSgr = enable
                 }
             }
+        }
+    }
+
+    /** 应用是否要鼠标事件：0=不要，1000/1002/1003=对应上报模式。 */
+    var mouseTracking: Int = 0
+        private set
+
+    /** 鼠标坐标编码是否用 SGR（`ESC [ < b ; x ; y M`）；否则用经典 `ESC [ M` + 三字节。 */
+    var mouseSgr: Boolean = false
+        private set
+
+    /** 当前是否处于备用屏幕（全屏 TUI 运行中）。滚轮/鼠标只在真正需要时才抢手势。 */
+    fun isAlternateScreen(): Boolean = isAltScreenActive
+
+    /**
+     * 编码一次鼠标事件（含滚轮）。
+     *
+     * @param button 0=左键；32=拖动中的左键移动；64/65=滚轮上/下（xterm 约定）
+     * @param col 列（0 基）
+     * @param row 行（0 基）
+     * @param press 按下/滚轮=M，抬起（释放）=m（仅 SGR 有区分）
+     */
+    fun encodeMouse(button: Int, col: Int, row: Int, press: Boolean = true): String {
+        val x = col.coerceAtLeast(0) + 1
+        val y = row.coerceAtLeast(0) + 1
+        return if (mouseSgr) {
+            "\u001b[<" + button + ";" + x + ";" + y + (if (press) "M" else "m")
+        } else {
+            val b = (32 + button).coerceIn(32, 255).toChar()
+            val cx = (32 + x).coerceIn(32, 255).toChar()
+            val cy = (32 + y).coerceIn(32, 255).toChar()
+            "\u001b[M" + b + cx + cy
         }
     }
     
@@ -550,8 +598,16 @@ class AnsiTerminalEmulator(
     
     private fun scrollUp(lines: Int = 1) {
         for (i in 0 until lines) {
+            // 🔴 滚动区域从 0 开始（普通全屏滚动）时，最旧行进入历史缓冲；
+            // 若 scrollTop > 0（DECSTBM 滚动区域，如 vim 编辑区），TUI 自己管理
+            // 内容，不进历史，避免 vim 滚动把编辑区内容混入历史。
+            if (scrollTop == 0 && transcript.size < MAX_TRANSCRIPT_ROWS) {
+                transcript.add(screenBuffer[0].copyOf())
+            }
+            // 🔴 必须 copyOf() 逐行拷贝，不能引用赋值：否则多行共享同一 Array，
+            // 后续任何一行被改写，其它行会「镜像」同样内容（终端滚动后文本错乱）。
             for (y in scrollTop until scrollBottom) {
-                screenBuffer[y] = screenBuffer[y + 1]
+                screenBuffer[y] = screenBuffer[y + 1].copyOf()
             }
             // BCE：滚动产生的空行继承当前背景色（TUI 应用依赖此行为绘制连续色块）
             screenBuffer[scrollBottom] = Array(screenWidth) { TerminalChar(' ', currentAttributes) }
@@ -561,7 +617,7 @@ class AnsiTerminalEmulator(
     private fun scrollDown(lines: Int = 1) {
         for (i in 0 until lines) {
             for (y in scrollBottom downTo scrollTop + 1) {
-                screenBuffer[y] = screenBuffer[y - 1]
+                screenBuffer[y] = screenBuffer[y - 1].copyOf()
             }
             screenBuffer[scrollTop] = Array(screenWidth) { TerminalChar() }
         }
@@ -579,7 +635,8 @@ class AnsiTerminalEmulator(
     
     private fun clearScreenAndScrollback() {
         clearScreen()
-        // 在实际实现中，这里还应该清除滚动回溯缓冲区
+        // 🔴 CSI 3 J：清屏并清空滚动历史
+        transcript.clear()
     }
     
     private fun eraseFromCursorToEnd() {
@@ -629,7 +686,7 @@ class AnsiTerminalEmulator(
     private fun insertLines(n: Int) {
         for (i in 0 until n) {
             for (y in scrollBottom downTo cursorY + 1) {
-                screenBuffer[y] = screenBuffer[y - 1]
+                screenBuffer[y] = screenBuffer[y - 1].copyOf()
             }
             screenBuffer[cursorY] = Array(screenWidth) { TerminalChar() }
         }
@@ -638,7 +695,7 @@ class AnsiTerminalEmulator(
     private fun deleteLines(n: Int) {
         for (i in 0 until n) {
             for (y in cursorY until scrollBottom) {
-                screenBuffer[y] = screenBuffer[y + 1]
+                screenBuffer[y] = screenBuffer[y + 1].copyOf()
             }
             screenBuffer[scrollBottom] = Array(screenWidth) { TerminalChar() }
         }
@@ -715,6 +772,24 @@ class AnsiTerminalEmulator(
     fun isCursorVisible(): Boolean = cursorVisible
     
     fun getScreenContent(): Array<Array<TerminalChar>> = screenBuffer
+
+    /**
+     * 返回「历史滚动缓冲 + 当前屏幕」的拼接视图。
+     *
+     * 渲染层用这个作为滚动数据源：buffer.size = 历史行数 + 当前屏行数，
+     * scrollOffsetY=0 时显示末尾（当前屏），滚动时 startRow 前移查看历史。
+     */
+    fun getScreenContentWithHistory(): Array<Array<TerminalChar>> {
+        if (transcript.isEmpty()) return screenBuffer
+        val total = transcript.size + screenHeight
+        val combined = Array(total) { y ->
+            if (y < transcript.size) transcript[y] else screenBuffer[y - transcript.size]
+        }
+        return combined
+    }
+
+    /** 历史行数（供渲染层计算滚动范围）。 */
+    fun getTranscriptSize(): Int = transcript.size
     
     fun resize(newWidth: Int, newHeight: Int) {
         val oldBuffer = screenBuffer
@@ -732,6 +807,10 @@ class AnsiTerminalEmulator(
         for (y in 0 until heightToCopy) {
             System.arraycopy(oldBuffer[y], 0, screenBuffer[y], 0, widthToCopy)
         }
+        
+        // 🔴 尺寸变化后历史行宽度失效，且重排会导致行错乱，直接清空历史
+        //（Termux 在 resize 时同样丢弃/重排 transcript）。
+        transcript.clear()
         
         cursorX = cursorX.coerceIn(0, screenWidth - 1)
         cursorY = cursorY.coerceIn(0, screenHeight - 1)

@@ -180,6 +180,7 @@ fun QuroClusterSettingsScreen(onBack: () -> Unit = {}) {
                 HostConfigSection(
                     models = models,
                     budget = ClusterRuntime.defaultCluster().budget,
+                    hostModelId = host?.modelProfileId ?: "",
                     onApply = { budget, modelId ->
                         scope.launch {
                             val cur = RoleRegistry.get(ctx, RoleRegistry.HOST_PERSONA_ID)
@@ -357,12 +358,15 @@ private fun RoleCard(
 private fun HostConfigSection(
     models: List<ModelProfile>,
     budget: ClusterBudget,
+    hostModelId: String = "",
     onApply: (ClusterBudget, String) -> Unit,
 ) {
     var maxTurns by remember { mutableStateOf(budget.maxTurns.toString()) }
     var maxReplan by remember { mutableStateOf(budget.maxReplan.toString()) }
     var fanout by remember { mutableStateOf(budget.proposeFanout.toString()) }
-    var modelId by remember { mutableStateOf(models.firstOrNull()?.id ?: "cloud:current") }
+    // 🔴 G5 修复（2026-11-06）：初始值取主持当前绑定，而不是列表第一个——
+    // 否则不碰下拉直接点保存，会把主持模型静默改成第一个。
+    var modelId by remember { mutableStateOf(hostModelId.ifBlank { models.firstOrNull()?.id ?: "cloud:current" }) }
     var modelOpen by remember { mutableStateOf(false) }
 
     Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -487,11 +491,13 @@ private fun EnrollDialog(
     onDismiss: () -> Unit,
     onDone: () -> Unit,
 ) {
-    val enrolled = remember { RoleRegistry.roles(ctx).map { it.personaId }.toSet() }
-    val candidates = remember {
-        QuroPersonaRepository(ctx).loadAll().filter { it.id !in enrolled && it.id != RoleRegistry.HOST_PERSONA_ID }
+    // 🔴 灵魂注入唯一入口 = 编辑角色（用户裁定 2026-11-06）：创建只登记名字/类型/职责/模型，
+    // 灵魂注入一律进「编辑角色」里配 —— 不搞创建时再选灵魂的多层结构。
+    var newName by remember { mutableStateOf("") }
+    // 🔴 2026-11-07：创建入口与编辑入口共用同一份角色类型库，不再是写死的四档枚举。
+    var selectedType by remember {
+        mutableStateOf(com.ai.assistance.quro.core.cluster.QuroRoleTypeRepository.default(ctx).name)
     }
-    var sel by remember { mutableStateOf(candidates.firstOrNull()?.id) }
     var kind by remember { mutableStateOf(RoleKind.EXPERT) }
     var duties by remember { mutableStateOf("") }
     var modelId by remember { mutableStateOf(models.firstOrNull()?.id ?: "cloud:current") }
@@ -501,75 +507,49 @@ private fun EnrollDialog(
         title = { Text("添加角色") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (candidates.isEmpty()) {
-                    Text("没有可用人格卡。请先在「人格」里创建一张。")
-                } else {
-                    Text(
-                        "选用人格卡",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                    LazyColumn(
-                        Modifier.fillMaxWidth().heightIn(max = 200.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(candidates, key = { it.id }) { p ->
-                            FilterChip(
-                                selected = sel == p.id,
-                                onClick = { sel = p.id },
-                                label = { Text(p.name) },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-                    // #190 RoleKind 扩到 5 档后，这里原来写死的 if(EXPERT) "专家" else "评审"
-                    // 会让「规划/执行」两档都显示成「专家」。必须用 k.label。
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        RoleKind.selectable.forEach { k ->
-                            FilterChip(
-                                selected = kind == k,
-                                onClick = { kind = k },
-                                label = { Text(k.label) },
-                            )
-                        }
-                    }
-                    OutlinedTextField(
-                        value = duties,
-                        onValueChange = { duties = it },
-                        label = { Text("职责（顿号/逗号分隔）") },
-                        supportingText = {
-                            Text("会原样进该角色的系统提示词；填得越具体，角色越像专家")
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 2,
-                    )
-                    // 角色深度 = 人格卡(角色设定/描述) × 集群职责/禁忌/技能。
-                    // 两边都空就一定是个「简单介绍」—— 明确告知，否则用户以为招完就完了。
-                    val pickedPersona = candidates.firstOrNull { it.id == sel }
-                    if (pickedPersona != null &&
-                        pickedPersona.roleSetting.isBlank() &&
-                        duties.isBlank()
-                    ) {
-                        Text(
-                            "⚠ 这张卡的「角色设定」是空的，你也没填职责 —— 这样招出来的会是" +
-                                "一个只有名字的空壳。请先填职责，或去「设置 → 人格」补角色设定。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("角色名") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                // 🔴 2026-11-07：与「编辑角色」同一份类型库、同一个新建入口，
+                // 不再出现「创建时四档写死、编辑时标签可自建」的两套口径。
+                RoleTypePickerCompact(
+                    ctx = ctx,
+                    selected = selectedType,
+                    onSelect = { t -> selectedType = t.name; kind = t.kind },
+                )
+                OutlinedTextField(
+                    value = duties,
+                    onValueChange = { duties = it },
+                    label = { Text("职责（顿号/逗号分隔）") },
+                    supportingText = {
+                        Text("会原样进该角色的系统提示词；填得越具体，角色越像专家")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                )
             }
         },
         confirmButton = {
             TextButton(
-                enabled = candidates.isNotEmpty() && sel != null,
+                enabled = newName.isNotBlank(),
                 onClick = {
-                    val id = sel ?: return@TextButton
-                    RoleRegistry.enroll(
-                        ctx, id,
-                        modelProfileId = modelId,
-                        role = kind,
-                        duties = duties.split(',', '，')
-                            .map { it.trim() }.filter { it.isNotBlank() },
+                    val pid = "persona_cluster_manual_${System.currentTimeMillis().toString().takeLast(8)}"
+                    RoleRegistry.upsert(
+                        ctx,
+                        RoleProfile(
+                            personaId = pid,
+                            name = newName.trim(),
+                            modelProfileId = modelId,
+                            role = kind,
+                            // 角色类型与编辑页共用单一真源：一个角色只写一个类型名
+                            tags = listOf(selectedType),
+                            duties = duties.split(',', '，')
+                                .map { it.trim() }.filter { it.isNotBlank() },
+                        ),
                     )
                     onDone()
                 },
@@ -580,8 +560,11 @@ private fun EnrollDialog(
 }
 
 private fun personaName(ctx: Context, personaId: String): String =
-    runCatching { QuroPersonaRepository(ctx).get(personaId)?.name }.getOrNull()
-        ?.takeIf { it.isNotBlank() } ?: personaId
+    // 🔴 灵魂解耦（2026-11-06）：角色名优先取集群自持档案，人格库只作老数据兜底
+    runCatching { RoleRegistry.get(ctx, personaId)?.name }.getOrNull()
+        ?.takeIf { it.isNotBlank() }
+        ?: runCatching { QuroPersonaRepository(ctx).get(personaId)?.name }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: personaId
 
 private fun toast(ctx: Context, msg: String) =
     Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()

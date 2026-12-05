@@ -42,10 +42,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /** 截取当前屏幕并保存为文件，返回文件路径。 */
 class ScreenshotTool : QuroTool {
     override val name = "screenshot"
-    override val description = "截取当前屏幕截图并保存。返回截图文件路径（可用于视觉分析）。无需参数 {}。"
-    override val parametersJson = """{"type":"object","properties":{}}"""
+    override val description = "截取当前屏幕截图并保存。返回截图文件路径（可用于视觉分析）。return_format=base64 时返回 Base64 全量数据（前缀 BASE64:，供视觉链路）。参数：{\"return_format\":\"path|base64\"}。"
+    override val parametersJson = """{"type":"object","properties":{"return_format":{"type":"string","enum":["path","base64"],"description":"path=文件路径（默认）/ base64=Base64 全量数据"}}}"""
 
     override fun run(context: Context, arguments: String): String {
+        val wantBase64 = runCatching { org.json.JSONObject(arguments).optString("return_format") }
+            .getOrElse { "" }.equals("base64", ignoreCase = true)
         val svc = QuroAccessibilityService.instance
             ?: return "❌ 无障碍服务未连接：请到设置 → 无障碍 → ZorvAI → 开启"
 
@@ -55,7 +57,7 @@ class ScreenshotTool : QuroTool {
                 val screenshot = captureWithAccessibility(svc)
                 if (screenshot != null) {
                     val path = saveScreenshot(context, screenshot)
-                    return "✅ 截图成功: $path"
+                    return if (wantBase64) encodeScreenshotBase64(path) else "✅ 截图成功: $path"
                 }
             }
 
@@ -65,15 +67,23 @@ class ScreenshotTool : QuroTool {
                 val bitmap = captureNodeTree(root)
                 if (bitmap != null) {
                     val path = saveScreenshot(context, bitmap)
-                    return "✅ 截图成功: $path"
+                    return if (wantBase64) encodeScreenshotBase64(path) else "✅ 截图成功: $path"
                 }
             }
 
             "❌ 截图失败：请确保已授予截图权限"
         } catch (e: Exception) {
-            "❌ 截图失败: ${e.message}"
+            "❌ 截图失败: " + e.message
         }
     }
+
+    /**
+     * 合并 screenshot_base64（2026-11-06）：文件读出后 Base64 全量返回。
+     * 旧 screenshot_base64 变体只回 base64_length 和 100 字预览，模型拿不到完整图。
+     */
+    private fun encodeScreenshotBase64(path: String): String = runCatching {
+        "BASE64:" + android.util.Base64.encodeToString(java.io.File(path.trim()).readBytes(), android.util.Base64.NO_WRAP)
+    }.getOrElse { "❌ 截图 Base64 编码失败: " + (it.message ?: it.javaClass.simpleName) }
 
     /**
      * 通过 AccessibilityService.takeScreenshot() 截图（Android P+）。
@@ -796,8 +806,32 @@ class SetTimerTool : QuroTool {
                 putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true)
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(intent)
-            "✅ 倒计时已设置: ${minutes}分钟 $label"
+            val resolved = intent.resolveActivity(context.packageManager) != null
+            if (resolved) {
+                context.startActivity(intent)
+                return "✅ 倒计时已设置: ${minutes}分钟 $label"
+            }
+            // 无系统时钟 App 时，退化为应用内倒计时（复用闹钟排程，到点弹通知）。
+            val scheduler = com.ai.assistance.quro.permissions.QuroAlarmScheduler(context)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                !scheduler.canScheduleExact()) {
+                scheduler.openExactAlarmSettings()
+                return "⚠️ 未找到系统时钟 App，且精确闹钟权限未授予（Android 12+ 需 SCHEDULE_EXACT_ALARM）。已打开系统设置页，请开启后重试。"
+            }
+            val fireAt = System.currentTimeMillis() + seconds * 1000L
+            val cal = java.util.Calendar.getInstance().apply { timeInMillis = fireAt }
+            scheduler.add(
+                com.ai.assistance.quro.permissions.QuroAlarmScheduler.ZorvAlarm(
+                    id = "timer_${System.currentTimeMillis()}",
+                    hour = cal.get(java.util.Calendar.HOUR_OF_DAY),
+                    minute = cal.get(java.util.Calendar.MINUTE),
+                    label = if (label.isNotBlank()) "倒计时：$label" else "倒计时",
+                    days = emptyList(),
+                    enabled = true,
+                    createdAt = System.currentTimeMillis(),
+                )
+            )
+            "✅ 已设置应用内倒计时（无系统时钟可用）：${minutes}分钟 $label，到点提醒"
         } catch (e: Exception) {
             "❌ 设置倒计时失败: ${e.message}"
         }

@@ -8,6 +8,7 @@ import android.util.Log
 import com.ai.assistance.quro.activity.QuroApplication
 import com.ai.assistance.quro.core.QuroAttachmentKit
 import com.ai.assistance.quro.core.QuroChatMessage
+import com.ai.assistance.quro.util.QuroDiag
 import com.ai.assistance.quro.core.QuroLlmMeta
 import com.ai.assistance.quro.core.QuroLlmResult
 import com.ai.assistance.quro.core.QuroToolCall
@@ -32,6 +33,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlin.coroutines.coroutineContext
+
+/**
+ * 历史回传 reasoning 时的截断长度。
+ *
+ * 只保留「上次判断了什么」，不把整段推演喂回去 —— 完整回传会让模型顺着自己的思考
+ * 继续推演（死循环思考）。2000 字符足够覆盖结论与关键约束，又能砍掉绝大部分过程。
+ */
+private const val REASONING_ECHO_MAX_CHARS = 2000
+
 
 private const val TAG = "QuroLlm"
 
@@ -70,18 +80,96 @@ private const val NET_CALL_TIMEOUT_MS = 90_000L
  * 用 adb logcat -s QuroLlm:* 可实时查看工具调用链路是否正常。
  */
 class QuroLlmClient(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        // 连接超时 15s：健康端点通常 <1s 建连，15s 足够；端点不可达时快速失败，
-        // 避免用户在「等等」状态干等 30s 才看到报错（原 30s 偏长）。读取超时保持 120s，
-        // 因为长生成（含 reasoning）可能持续数分钟，不应被误杀。
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build(),
+    private val client: OkHttpClient = SHARED_CLIENT,
 ) {
     companion object {
         /** 单次响应体最大 4MB；超过此限制的响应（如 MiMo 超长 reasoning）直接截断，
          * 作为内存护栏，避免超大响应直接 OOM。 */
         const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+        /** 内联文本文件的最大字节数（约 30KB），超过则退回工具提示，避免超长正文淹没上下文。 */
+        const val MAX_INLINE_TEXT_BYTES = 30_000L
+        /** 内联文本最大字符数。 */
+        const val MAX_INLINE_TEXT_CHARS = 12_000
+
+        /** 首包延迟埋点。用 `adb logcat -s QuroLatency:*` 可直接看每段耗时。 */
+        private const val LAT = "QuroLatency"
+
+        /**
+         * 进程级共享的连接池（2026-11-02）。
+         *
+         * 🔴 修的是「发一条消息很久才响应」——不是执行慢，是**首字之前**就慢：
+         * 原来这里是默认参数 `OkHttpClient.Builder()...build()`，而
+         * ViewModel 每次发送前都 `QuroAssistant(QuroLlmClient(), ...)`，
+         * 于是**每发一条消息就新建一个 OkHttpClient = 一个全新的连接池**：
+         *   DNS 解析 → TCP 三次握手 → TLS 握手（国内到中转域名几百毫秒到数秒）
+         * 全部重来一遍，且发生在用户点完发送、屏幕上什么都还没动的那一段。
+         *
+         * 共享后：连接、TLS 会话、HTTP/2 多路复用、DNS 结果全部复用，
+         * 首包只剩「上传请求体 + 服务端 prefill」两段真开销。
+         */
+        internal val SHARED_CLIENT: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                // 建连 10s：健康端点 <1s；不可达时快速暴露，不让用户干等 15s
+                .connectTimeout(10, TimeUnit.SECONDS)
+                // 读 120s：长思考/长生成可能持续数分钟，每收到字节都会重置
+                .readTimeout(120, TimeUnit.SECONDS)
+                .writeTimeout(60, TimeUnit.SECONDS)
+                // 不设整体 callTimeout：会把合法的长生成掐死
+                .callTimeout(0, TimeUnit.MILLISECONDS)
+                // 保活 5 分钟：切页面、隔一会儿再发，连接还能复用
+                .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
+                .retryOnConnectionFailure(true)
+                .dns(CacheDns)
+                .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
+                .build()
+        }
+
+        /**
+         * DNS 缓存 + **IPv4 优先**。
+         *
+         * 两个国内实测的「首包慢」来源：
+         *  ① 每次新建连接重解析域名（系统 DNS 缓存不可靠，切网络后尤其明显）；
+         *  ② 域名同时有 AAAA 记录时，系统常先试 IPv6 —— 黑洞环境要等超时才回落 IPv4，
+         *     一次就是好几秒，而且全在首字之前。
+         * 缓存 5 分钟（CDN 切换最多晚 5 分钟，可接受），解析结果把 IPv4 排在前面。
+         */
+        private object CacheDns : okhttp3.Dns {
+            private const val TTL_MS = 5 * 60 * 1000L
+            private val cache =
+                java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<java.net.InetAddress>>>()
+
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                val now = System.currentTimeMillis()
+                cache[hostname]?.let { (at, addrs) ->
+                    if (now - at < TTL_MS) return addrs
+                }
+                val resolved = okhttp3.Dns.SYSTEM.lookup(hostname)
+                if (resolved.isEmpty()) return resolved
+                // IPv4 优先，其余保持原序（IPv6 只作为兜底）
+                val ordered = resolved.sortedBy { if (it is java.net.Inet4Address) 0 else 1 }
+                cache[hostname] = now to ordered
+                return ordered
+            }
+        }
+
+        /**
+         * 预热一条连接：提前把 DNS + TCP + TLS 做完，让这段固定开销发生在**空闲时**，
+         * 而不是用户点完发送之后。失败无所谓（4xx 也算建连成功）。
+         */
+        fun warmUp(baseUrl: String) {
+            val host = runCatching { java.net.URI(baseUrl.trim()).host }.getOrNull()
+            if (host.isNullOrBlank()) return
+            Thread {
+                val t = System.currentTimeMillis()
+                runCatching {
+                    CacheDns.lookup(host)
+                    val url = baseUrl.trim().trimEnd('/') + "/"
+                    SHARED_CLIENT.newCall(Request.Builder().url(url).head().build()).execute().close()
+                }.onFailure { Log.d(TAG, "warmUp($host) 失败：${it.message}") }
+                Log.i(LAT, "warmUp($host) +${System.currentTimeMillis() - t}ms")
+            }.apply { isDaemon = true; name = "qllm-warmup" }.start()
+        }
     }
 
     suspend fun chat(
@@ -111,6 +199,10 @@ class QuroLlmClient(
         // 现按规则补全：裸 host → /v1/chat/completions；以 /v1 结尾 → /chat/completions；
         // 已带完整路径则原样；末尾加 '#' 可关闭自动补全（直达原始 URL）。
         val url = completeEndpoint(baseUrl)
+        // 🔴 首包延迟的分段计时起点（见 streamChat 里的 QuroLatency 日志）。
+        // 用户反馈「发一条消息很久才响应，但不是执行慢」，所以必须把
+        // 「请求体构造 / 请求发出 / 响应头 / 首个 token」拆开看，别再靠猜。
+        val tEnter = System.currentTimeMillis()
         // 🔧 OpenAI 官方 reasoning 模型（o1 / o3 / o4 系列）硬伤修复：
         //  这类模型**不支持 max_tokens**，必须发 max_completion_tokens，否则直接 400
         //  「max_tokens is not supported with this model」→ 整轮失败（表现为「部分模型直接不回复」，
@@ -224,8 +316,11 @@ class QuroLlmClient(
             if (stream) put("stream", true)
         }
         val bodyStr = body.toString()
-        // ===== 调试日志：请求体概览（Logcat tag=QuroLlm）=====
-        Log.i(TAG, ">>> REQUEST  model=$model url=$url messages=${messages.size} tools=${tools.size} maxTokens=$effectiveMaxTokens body=${bodyStr.length}ch")
+        val hintCount = messages.count { it.externalHint }
+        // 请求概览走 E 级日志并按天落盘：部分 ROM 只保留 E 级日志，I 级完全不可见。
+        // 带上 messages 数量与外部提示条数，可直接判断提示是否真的进入本轮请求。
+        Log.e(TAG, ">>> REQUEST  model=$model url=$url messages=${messages.size} hints=$hintCount tools=${tools.size} maxTokens=$effectiveMaxTokens body=${bodyStr.length}ch")
+        QuroDiag.log("LLM_REQUEST", "model=$model messages=${messages.size} hints=$hintCount tools=${tools.size} body=${bodyStr.length}ch url=$url")
         // 思考控制的编译依据单列一行：线上「为什么这个模型没生效」全靠它定位。
         Log.i(TAG, ">>> REASONING ${reasoningPlan.summary()}")
         // N6：这个判定错了不会报错、只会让模型「失忆」，所以必须在日志里直接可见。
@@ -244,7 +339,9 @@ class QuroLlmClient(
             .build()
         // 流式路径：逐字回调，不走重试（避免半截 token 后重试造成内容错乱）。
         if (stream && onToken != null) {
-            return streamChat(req, bodyStr, onToken, onThinking)
+            Log.i(LAT, "①请求体就绪 body=${bodyStr.length}ch tools=${tools.size} " +
+                "耗时=${System.currentTimeMillis() - tEnter}ms（含历史+提示词序列化）")
+            return streamChat(req, bodyStr, onToken, onThinking, tEnter)
         }
         // 重试策略：网关类临时故障（5xx / 429）与网络异常（超时/连接失败）自动重试，
         // 避免 openresty 等反向代理偶发 502/503 直接把原始错误甩给用户。
@@ -278,7 +375,10 @@ class QuroLlmClient(
                 runCatching { call.cancel() }
             }
             try {
+                val tReq = System.currentTimeMillis()
                 val callResult = call.execute().use { resp ->
+                    Log.i(LAT, "②非流式响应头 HTTP=${resp.code} 发出→头=${System.currentTimeMillis() - tReq}ms " +
+                        "总=${System.currentTimeMillis() - tEnter}ms")
                     val rawBody = resp.body?.string().orEmpty()
                     // 🛡️ 响应体超限截断：MiMo 等推理模型可能返回数 MB 的 reasoning_content，
                     // org.json 递归解析时 StackOverflowError → "stack size 8188KB"。
@@ -556,12 +656,21 @@ class QuroLlmClient(
 
     private fun messageToJson(m: QuroChatMessage, emitReasoning: Boolean = true): JSONObject {
         val o = JSONObject().put("role", m.role)
-        // 🔧 toolfix8：推理模型的思考过程（reasoning_content）随 assistant 消息一并回传。
-        //  mimo-v2.5 等严格上游要求带 tool_calls 的 assistant 历史必须带 reasoning_content，
-        //  缺失会被拒收 → 500。o 系列推理模型（isReasoningModel）服务端不接受输入侧的
-        //  reasoning_content，故对其不发送（避免 400）。其余模型 reasoning 本就为空，不会发送。
-        if (emitReasoning && m.reasoning != null) {
-            o.put("reasoning_content", m.reasoning)
+        // 🔴 推理回传的**止血点**（死循环思考的真正成因）。
+        //
+        // 旧实现：只要 emitReasoning 为 true（QuroReasoningEcho 对除 o 系/GPT-5 之外的
+        // 所有家族都返回 true），历史里**每条** assistant 消息都把完整的 reasoning 发回上游。
+        // 于是模型每一轮都读到自己上一轮的整段思考，顺着「接着想」，思考越滚越长，
+        // 最终在同一段话里原地复读 —— 用户看到的就是「一直思考、几分钟不出结果」。
+        // 这不是工具慢，也不是轮次太多：它压根走不到下一轮，轮次级检测对它无效。
+        //
+        // 现在收紧成两条：
+        //  1. 只有**带 tool_calls** 的消息才回传 —— 那是 MiMo 等严格上游的硬要求
+        //     （缺 reasoning_content 会 400/500），不能省；
+        //  2. 回传时**截断**到 2000 字符 —— 让模型知道「上次判断了什么」即可，
+        //     不需要把整段推演再喂回去（那正是让它继续推演的燃料）。
+        if (emitReasoning && m.reasoning != null && m.role == "assistant" && m.toolCalls != null) {
+            o.put("reasoning_content", m.reasoning.take(REASONING_ECHO_MAX_CHARS))
         }
         // 🔧 清洗非法字符：发送前统一清洗，保证请求体 JSON 合法且喂给模型的文本干净。
         val safeContent = sanitizeForLlm(m.content)
@@ -617,11 +726,18 @@ class QuroLlmClient(
                         append("\n  路径: ${att.uri}")
                         append("\n  大小: ${sizeMB}MB")
                         append("\n  类型: ${att.mime}")
-                        // 对于文档类型，提示AI可以使用 aiwps_read 工具读取
-                        if (att.mime.contains("pdf") || att.mime.contains("document") ||
-                            att.mime.contains("text") || att.name.endsWith(".txt") ||
-                            att.name.endsWith(".md") || att.name.endsWith(".csv")) {
-                            append("\n  💡 你可以使用 aiwps_read 工具读取此文件内容")
+                        // 纯文本类文件：直接读取内容喂给模型，让 AI 无需再调工具即可理解正文。
+                        // uri 是应用私有目录绝对路径（QuroAttachmentKit.fromUri 已复制落盘）。
+                        val inline = readInlineTextFile(att)
+                        if (inline != null) {
+                            append("\n  内容：\n$inline")
+                        } else {
+                            // 非文本类（docx/xlsx/pptx/pdf 等）：提示 AI 用工具读取
+                            if (att.mime.contains("pdf") || att.mime.contains("document") ||
+                                att.mime.contains("text") || att.name.endsWith(".txt") ||
+                                att.name.endsWith(".md") || att.name.endsWith(".csv")) {
+                                append("\n  💡 你可以使用 aiwps_read 工具读取此文件内容")
+                            }
                         }
                     }
                 }
@@ -644,6 +760,31 @@ class QuroLlmClient(
             o.put("content", safeContent)
         }
         return o
+    }
+
+    /** 纯文本类附件的扩展名集合（可直接读内容喂模型）。 */
+    private val INLINE_TEXT_EXTS = setOf(
+        "txt", "md", "markdown", "csv", "tsv", "json", "xml", "yml", "yaml",
+        "log", "html", "htm", "js", "ts", "kt", "java", "py", "go", "rs", "c", "cpp", "h",
+        "sh", "bat", "ini", "conf", "properties", "sql",
+    )
+
+    /**
+     * 读取纯文本类附件内容（供多模态消息直接内联喂给模型）。
+     * 仅对白名单扩展名 + 大小 ≤ [MAX_INLINE_TEXT_BYTES] 的文件读取，
+     * 超过阈值或非文本/读取失败返回 null（由调用方回落到工具提示）。
+     */
+    private fun readInlineTextFile(att: com.ai.assistance.quro.core.QuroAttachment): String? {
+        val ext = att.name.substringAfterLast('.', "").lowercase()
+        if (ext !in INLINE_TEXT_EXTS) return null
+        if (att.size > MAX_INLINE_TEXT_BYTES) return null
+        return runCatching {
+            val f = java.io.File(att.uri)
+            if (!f.exists() || !f.isFile) return null
+            val text = f.readText(Charsets.UTF_8)
+            if (text.isBlank()) return null
+            text.take(MAX_INLINE_TEXT_CHARS)
+        }.getOrNull()
     }
 
     /**
@@ -671,6 +812,10 @@ class QuroLlmClient(
         val out = ArrayList<QuroChatMessage>(input.size)
         // 当前「等待 tool 结果回填」的 tool_call id 集合（LinkedHashSet 保顺序）。
         var open = linkedSetOf<String>()
+        // 生成中注入的外部提示可能正好落在未闭合的工具调用组之间。直接剔除会让
+        // 「轮内注入」失效；插在 assistant[tool_calls] 与 tool 结果之间又会被严格上游判 400。
+        // 做法是先暂存，等该组 tool 结果闭合后立即追加，既保住顺序合法，也不丢提示。
+        val pendingHints = ArrayList<QuroChatMessage>()
         for (m in input) {
             when {
                 m.toolCalls != null && m.toolCalls.isNotEmpty() -> {
@@ -684,10 +829,15 @@ class QuroLlmClient(
                     if (m.toolCallId != null && m.toolCallId in open) {
                         out.add(m)
                         open.remove(m.toolCallId)
+                        if (open.isEmpty() && pendingHints.isNotEmpty()) {
+                            out.addAll(pendingHints)
+                            pendingHints.clear()
+                        }
                     } else {
                         Log.d(TAG, "🔧 丢弃孤儿 tool 结果（tool_call_id=${m.toolCallId ?: "null"} 无对应开放调用）")
                     }
                 }
+                m.externalHint && open.isNotEmpty() -> pendingHints.add(m)
                 else -> {
                     // user / assistant 文本：open 非空说明有未闭合工具调用、中间插了非 tool 消息 → 剔除插队消息。
                     if (open.isNotEmpty()) {
@@ -698,6 +848,8 @@ class QuroLlmClient(
                 }
             }
         }
+        // 整轮都没有闭合的工具组（或提示落在末尾）：追加到末尾，下一跳请求仍会读到。
+        if (pendingHints.isNotEmpty()) out.addAll(pendingHints)
         // 终态兜底：仍有未闭合调用 → 从原 assistant 剥离 dangling tool_calls。
         if (open.isNotEmpty()) {
             val idx = out.indexOfLast { it.toolCalls != null && it.toolCalls!!.any { c -> c.id in open } }
@@ -857,7 +1009,14 @@ class QuroLlmClient(
      *    这与非流式 chat() 的重试策略对齐，也对齐「其他客户端连得上」的体感——
      *    单次建连因路由/解析抖动失败不该直接判死，给一次重连机会；已吐出内容则不重试（避免错乱）。
      */
-    private suspend fun streamChat(req: Request, requestBody: String, onToken: (String) -> Unit, onThinking: ((String) -> Unit)? = null): QuroLlmResult {
+    private suspend fun streamChat(
+        req: Request,
+        requestBody: String,
+        onToken: (String) -> Unit,
+        onThinking: ((String) -> Unit)? = null,
+        tEnter: Long = System.currentTimeMillis(),
+    ): QuroLlmResult {
+        var firstTokenLogged = false
         val contentAcc = StringBuilder()
         val reasoningAcc = StringBuilder()
         // 🔧 思考标签剥离：DeepSeek-R1 / Qwen-Think 等推理模型把 <think>…</think> 直接混进 content 流，
@@ -881,7 +1040,17 @@ class QuroLlmClient(
                     else { reasoningAcc.append(s.substring(0, m.range.first)); inThink = false; s = s.substring(m.range.last + 1) }
                 }
             }
-            if (contentAcc.length != prevContentLen) { onToken(contentAcc.toString()); prevContentLen = contentAcc.length }
+            if (contentAcc.length != prevContentLen) {
+                // 首个正文 token 的时刻 = 用户真正「看到东西开始动」的时间点。
+                // 这是判断「慢在首包还是慢在生成」的唯一可靠分界。
+                if (!firstTokenLogged) {
+                    firstTokenLogged = true
+                    Log.i(LAT, "③首个 token 到达 总=${System.currentTimeMillis() - tEnter}ms " +
+                        "（此前的耗时全在『首字之前』：建连/等待上游）")
+                }
+                onToken(contentAcc.toString())
+                prevContentLen = contentAcc.length
+            }
             if (reasoningAcc.length != prevReasonLen) { onThinking?.invoke(reasoningAcc.toString()); prevReasonLen = reasoningAcc.length }
         }
         // 🔧 v291 修复：流式响应里模型返回的 tool_calls 也以 delta 形式下发，必须按 index 累计
@@ -904,6 +1073,10 @@ class QuroLlmClient(
             // usage 在顶层 usage（部分网关仅非流式回；流式整轮没有也属正常）。
             // 声明在重试循环**内** → 每轮天然重置，避免上一轮残留污染本轮判定。
             var rawFinishReason: String? = null
+            // 🔴 单轮内推理打转的主动掐断：模型在 reasoning 里复读时这条流会一路吐到 token 上限，
+            // 上层几十秒到几分钟拿不到返回、界面永远「思考中」。轮次检测对此无效 —— 压根没到下一轮。
+            val reasoningGuard = ReasoningLoopGuard()
+            var stallReason: String? = null
             var usageObj: JSONObject? = null
             if (attempt > 0) {
                 // 已吐出内容 → 不再重试，按已有内容兜底（下方统一处理）。
@@ -921,7 +1094,11 @@ class QuroLlmClient(
                     if (cause is CancellationException) runCatching { call.cancel() }
                 }
                 val result = try {
+                    val tReq = System.currentTimeMillis()
                     call.execute().use { resp ->
+                    Log.i(LAT, "②响应头 HTTP=${resp.code} " +
+                        "发出→头=${System.currentTimeMillis() - tReq}ms " +
+                        "总=${System.currentTimeMillis() - tEnter}ms")
                     if (!resp.isSuccessful) {
                         val respText = resp.body?.string().orEmpty()
                         val code = resp.code
@@ -980,6 +1157,12 @@ class QuroLlmClient(
                                     // 此前云端只在终态 result 里带 reasoning，思考段生成期间 UI 完全空白，
                                     // 体感等同「卡住/不回复」。现在每片 reasoning 增量即回调，UI 边想边显示。
                                     onThinking?.invoke(reasoningAcc.toString())
+                                    // 判定在复读 → 立即断流，不等模型自己收尾
+                                    if (reasoningGuard.onReasoning(reasoningAcc)) {
+                                        stallReason = reasoningGuard.stallReason
+                                        Log.w(TAG, "<<< 推理打转，主动断流：$stallReason")
+                                        break
+                                    }
                                 }
                                 // 🔧 累计流式 tool_calls（index 槽位 + name/arguments 拼接）
                                 val tcs = delta.optJSONArray("tool_calls")
@@ -1001,7 +1184,12 @@ class QuroLlmClient(
                         }
                     }
                     // 与 parse() 一致：tool_calls 优先于 content
-                    buildToolCallsOrText(toolAcc, contentAcc, reasoningAcc, readMeta(rawFinishReason, usageObj))
+                    // 推理打转且一个字正文都没产出 → 这轮等于失败，明确告知用户，别返回空文本
+                    if (stallReason != null && contentAcc.isEmpty() && toolAcc.isEmpty()) {
+                        QuroLlmResult.Error(ReasoningLoopGuard.STALL_NOTE)
+                    } else {
+                        buildToolCallsOrText(toolAcc, contentAcc, reasoningAcc, readMeta(rawFinishReason, usageObj))
+                    }
                 }
                 } finally {
                     cancelHook?.dispose()

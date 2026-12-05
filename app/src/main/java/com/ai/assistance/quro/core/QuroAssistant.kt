@@ -24,6 +24,7 @@ import org.json.JSONObject
 import android.util.Log
 import com.ai.assistance.quro.core.QuroToolSpec
 import com.ai.assistance.quro.core.tools.QuroToolRouter
+import com.ai.assistance.quro.core.tools.ToolCategoryRegistry
 import java.util.IdentityHashMap
 import com.ai.assistance.quro.core.agent.QuroAgentTrace
 import com.ai.assistance.quro.core.agent.orchestration.TaskPlanner
@@ -53,6 +54,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
+ * 工具轮思考最多保留几步（更早的清空）。
+ *
+ * 模型陷入循环时每轮都会吐一段几乎相同的思考，全存下来会在折叠区堆出几百条重复内容
+ * （用户展开思考看到的就是一片「好的，让我执行。」）。只留最近几步即可看清
+ * 「现在在干什么」，完整过程另有 QuroAgentTrace 可查。
+ */
+private const val TOOL_THINK_KEEP = 8
+
+/**
  * Quro 助手编排核心：对话 + 工具调用的 ReAct 式循环。
  * - 把用户消息写入会话
  * - 调用 LLM；若返回工具调用，则执行工具并把结果回灌，再让 LLM 产出最终答复
@@ -62,6 +72,33 @@ class QuroAssistant(
     private val registry: QuroToolRegistry,
     private val store: QuroConversationStore,
 ) {
+
+    /**
+     * 本轮（最近一次 [ask]）最后一次 LLM 调用的**停止原因与用量**。
+     *
+     * 为什么挂在实例上而不是从 [ask] 返回：`ask` 的返回值是给用户看的正文，
+     * 早期版本把 `finish_reason` / `usage` 全丢在客户端内部（见 [QuroLlmMeta] 的缺口说明），
+     * 改动返回值会波及全部调用方（语音球 / 视频通话 / IM 机器人 / 键盘）。
+     * 挂一个只读快照，调用方按需取，零破坏。
+     *
+     * 语义：**只反映最后一帧**。多轮工具循环里前面几帧的 meta 会被覆盖，
+     * 这是刻意的 —— 决定「这一轮为什么结束」的是最后一帧。
+     */
+    @Volatile
+    var lastTurnMeta: QuroLlmMeta = QuroLlmMeta.EMPTY
+        private set
+
+    /**
+     * 本轮模型发出、但本地无法解析成工具调用的次数。
+     *
+     * 与「工具执行失败」是两件事：这里是**模型没把 JSON 写对**（缺括号、参数类型错、
+     * 调了不存在的工具名），属于模型侧问题；工具执行失败是本地环境问题。
+     * 两者给用户的处置建议完全不同，因此分开计数。
+     */
+    @Volatile
+    var malformedToolCalls: Int = 0
+        private set
+
     private val engine = QuroToolEngine(registry)
 
     /**
@@ -101,6 +138,79 @@ class QuroAssistant(
 
     /** 一趟 ReAct 在编排器里的步骤 id（仅用于轨迹展示）。 */
     private val REACT_PASS_STEP_ID = "react_pass"
+
+    /**
+     * 云端模型调用 + 故障转移兜底。
+     *
+     * 主链路此前直接 [client.chat]，当前提供商失败就整轮报错，[QuroFailoverManager]
+     * 那套「多提供商故障转移」从未真正接进对话（写了没接线）。现补上：先用当前
+     * [QuroModelConfig] 直连；若返回 [QuroLlmResult.Error]，再按优先级遍历
+     * [QuroMultiProviderRepository] 里其他「启用且非当前」的提供商重试，首个成功即返回。
+     *
+     * 兜底只覆盖「结果级失败」（Error 分支），异常仍向上抛由外层 [runCatching] 处理；
+     * 取消信号（CancellationException）绝不吞，保证「停止生成」依然即时生效。
+     */
+    private suspend fun chatCloudWithFailover(
+        context: Context,
+        cfg: QuroModelConfig,
+        llmMessages: List<QuroChatMessage>,
+        temperature: Float,
+        maxTokens: Int,
+        reasoningLevel: QuroReasoningControl.ThinkingLevel,
+        tools: List<QuroToolSpec>,
+        stream: Boolean,
+        onToken: ((String) -> Unit)?,
+        onThinking: ((String) -> Unit)?,
+    ): QuroLlmResult {
+        val first = client.chat(
+            baseUrl = cfg.baseUrl,
+            apiKey = cfg.apiKey,
+            model = cfg.model,
+            messages = llmMessages,
+            temperature = temperature,
+            maxTokens = maxTokens,
+            provider = cfg.provider,
+            thinkingLevel = reasoningLevel,
+            tools = tools,
+            stream = stream,
+            onToken = onToken,
+            onThinking = onThinking,
+        )
+        if (first !is QuroLlmResult.Error) return first
+
+        // 当前提供商失败 → 遍历备用提供商重试（排除当前，避免原地重试）。
+        val fallback = runCatching {
+            com.ai.assistance.quro.core.model.QuroMultiProviderRepository(context)
+                .getEnabledConfigs()
+                .filter { it.baseUrl.isNotBlank() && it.defaultModel.isNotBlank() }
+                .filter { it.baseUrl != cfg.baseUrl || it.defaultModel != cfg.model }
+        }.getOrNull().orEmpty()
+        if (fallback.isEmpty()) return first
+
+        for (alt in fallback) {
+            val r = runCatching {
+                client.chat(
+                    baseUrl = alt.baseUrl,
+                    apiKey = alt.apiKey,
+                    model = alt.defaultModel,
+                    messages = llmMessages,
+                    temperature = temperature,
+                    maxTokens = maxTokens,
+                    provider = alt.providerType.name,
+                    thinkingLevel = reasoningLevel,
+                    tools = tools,
+                    stream = stream,
+                    onToken = onToken,
+                    onThinking = onThinking,
+                )
+            }.getOrNull() ?: continue
+            if (r !is QuroLlmResult.Error) {
+                QuroDiag.log("Failover", "当前提供商失败，已切换到备用提供商 ${alt.name} (${alt.defaultModel})")
+                return r
+            }
+        }
+        return first
+    }
 
     /** 用宿主云端模型做自由编排策划（仅当配置了 API Key 时可用；否则返回 null → 退化为本地启发式策划）。 */
     private fun buildHostCompleter(context: Context): LlmCompleter? {
@@ -288,6 +398,14 @@ class QuroAssistant(
         historyRounds: Int = 0,
         deepThink: Boolean = false,
         subAgentEnabled: Boolean = true,
+        enabledToolCategories: List<String> = emptyList(),
+        /**
+         * 回合内实时过程事件出口（厂商助手入口用，默认 null）。
+         * 与 [QuroConversationStore] 的占位气泡、[QuroAgentTrace] 轨迹总线同源，
+         * 但可跨进程送给 Eta hook 渲染器；主聊 / IM / 桌宠等既有调用方不传，行为零变化。
+         * 注意：只有 `stream = true` 时才会产生逐字 [QuroAssistantStreamEvent.TextAccumulated]。
+         */
+        onStreamEvent: ((QuroAssistantStreamEvent) -> Unit)? = null,
         onUpdate: (() -> Unit)? = null,
     ): String =
         withContext(Dispatchers.IO) {
@@ -306,6 +424,10 @@ class QuroAssistant(
                 content = systemPrompt + buildDeepThinkDirective(deepThink) + langTail,
             )
             var lastText = ""
+            // 本轮统计清零：同一个 Assistant 实例会被反复使用（子智能体、IM、语音球共用），
+            // 不清零会把上一轮的停止原因带到这一轮，归因就会张冠李戴。
+            lastTurnMeta = QuroLlmMeta.EMPTY
+            malformedToolCalls = 0
             // 🔗 编排接线（本轮落点）：此前 LongHorizonOrchestrator.runTask 全仓零调用（死代码），
             //   「策划 + 交付闸门 + 重规划」只在 ask() 内自己实现了一套补丁式重试。
             //   现在把 ReAct 循环抽成**一趟执行体**（reactPass），交给 runTask 作为任务级闭环驱动：
@@ -316,6 +438,10 @@ class QuroAssistant(
             //   多趟之间共用同一个占位气泡（用户视角是「同一条回答被续写」，而非刷出多条气泡）。
             var streamPlaceholderId: String? = null
             var lastStreamEmitMs = 0L
+            // 思考计时：首个思考 token 到达时刻；首个可见 token 到达时结算为 thinkDurationMs。
+            // 0 = 还没开始思考 / 已结算。旧消息与不支持 reasoning 的模型保持 0，UI 回退「N 步」口径。
+            var thinkStartMs = 0L
+            var thinkDurWritten = false
             // 🔧 #765 防御：记录流式累计文本，终态 result.content 异常空白时回退到此，避免正文被截断覆盖。
             var streamedContent: String = ""
             // 🔑 编排与容错层：本次运行的检查点。
@@ -346,6 +472,13 @@ class QuroAssistant(
             }
             val cpClear: () -> Unit = { runCatching { checkpoint.clear(runId) } }
             val emit = { onUpdate?.invoke() }
+            // 厂商助手入口的实时事件出口。与 emit()/QuroAgentTrace 同源，但独立成结构化事件，
+            // 便于 QuroAgentTurnRunner 经 ContentProvider 增量送给 Eta hook 渲染器。
+            // 任何回调异常都被吞掉：插桩点绝不拖慢或打断主聊 / Agent 回合。
+            val fire: (QuroAssistantStreamEvent) -> Unit = { event ->
+                onStreamEvent?.let { sink -> runCatching { sink(event) } }
+                Unit
+            }
             QuroAgentTrace.status("assistant", "AI 开始响应")
             // 自动触发流体云通知：AI 开始处理时创建胶囊
             showFluidCloudSafe(context, "ZorvAI", "处理中...", 0)
@@ -389,17 +522,32 @@ class QuroAssistant(
                     SUBAGENT_TOOL_PARAMS,
                 )
             }
+            // 工具类别白名单（按 Bot 隔离）：persona 声明了 enabledToolCategories 时，
+            // 只保留命中白名单类别的工具；空白名单 = 全部（保持旧行为零迁移）。
+            val categoryAwareSpecs = if (enabledToolCategories.isEmpty()) {
+                agentAwareSpecs
+            } else {
+                agentAwareSpecs.filter {
+                    ToolCategoryRegistry.categoryOf(it.name) in enabledToolCategories
+                }
+            }
             // 🔧 渐进式工具披露 / RAG 式按需检索：每轮只下发【路由目录 + 常驻核心 + 已加载】，而非全部工具。
             // router 实例按会话(store)保留，跨轮次累积「已加载」工具，避免每次都扫全量、也不需要每次 discovery。
             // ⚠️ 传入 context：已加载集合要落盘（进程被杀后不必重新学一遍工具参数）。
             val activeToolRouter = if (QuroToolRouter.PROGRESSIVE && !isLocal) {
                 toolRouters.getOrPut(store) {
-                    QuroToolRouter(agentAwareSpecs, context.applicationContext)
-                }.also { it.setSpecs(agentAwareSpecs) }
+                    QuroToolRouter(categoryAwareSpecs, context.applicationContext)
+                }.also { it.setSpecs(categoryAwareSpecs) }
             } else null
-            Log.i("QuroAssistant", "tool mode=${if (!effEnableTools) "off" else if (QuroToolRouter.PROGRESSIVE && !isLocal) "rag(${activeToolRouter?.activeSpecs()?.size})" else if (cfg.useFullTools) "full(${agentAwareSpecs.size})" else "core(${agentAwareSpecs.size})"}")
+            Log.i("QuroAssistant", "tool mode=${if (!effEnableTools) "off" else if (QuroToolRouter.PROGRESSIVE && !isLocal) "rag(${activeToolRouter?.activeSpecs()?.size})" else if (cfg.useFullTools) "full(${categoryAwareSpecs.size})" else "core(${categoryAwareSpecs.size})"}")
             // 诊断日志：确认 aci/workspace 工具是否在下发列表中
-            val aciWsTools = agentAwareSpecs.filter { it.name.startsWith("aci_") || it.name.startsWith("workspace_") }
+            val unifiedNames = setOf(
+                "web", "mcp", "linux_env", "wf", "cms", "auth_service", "workspace",
+                "shizuku", "terminal", "keyboard", "aci", "root", "screen", "permissions", "memory",
+            )
+            val aciWsTools = categoryAwareSpecs.filter {
+                it.name in unifiedNames || it.name.startsWith("aci_") || it.name.startsWith("workspace_")
+            }
             if (aciWsTools.isNotEmpty()) {
                 Log.i("QuroAssistant", "aci/workspace tools included: ${aciWsTools.map { it.name }}")
             } else {
@@ -413,6 +561,9 @@ class QuroAssistant(
             // 仅保留一个极高的安全天花板作最后兜底（云端 2000 / 离线 12）；真实多步任务远不会触及。
             // 🔐 一趟 ReAct = 编排器的一个执行步骤。轮次上限按趟重置：
             //   闸门打回后重新策划再跑一趟，每趟都该有完整预算（共用一个计数器会让第二趟直接被腰斩）。
+            //
+            // ⚠️ 这个上限是**安全天花板**，不是治循环的手段 —— 别靠压低它来掩盖「模型原地打转」。
+            // 真正的修复在下方「死循环检测」：靠签名重复识别原地打转并当场给模型出路。
             val roundLimit = if (isLocal) 12 else if (cfg.maxToolRounds in 1..2000) cfg.maxToolRounds else 2000
 
             // 🔴 issue #11 问题6：本趟 ReAct 若撞上「确定性失败」（LLM 上下文超限等），
@@ -433,11 +584,14 @@ class QuroAssistant(
             val recentSigs = mutableListOf<String>()
             var loopRepeatStreak = 0      // 连续命中窗口内已有签名的轮数（=原地打转）
             var loopSegmentHadText = true // 当前潜在循环段内是否产出过最终文本
+            // 窗口内打转的干预提示只对同一签名发一次，避免把上下文灌满
+            var warnedForLoopSig: String? = null
             while (round < roundLimit) {
                 // 协作取消点：用户点击「停止生成」取消父 Job 后，下一轮循环立即抛 CancellationException，
                 // 避免生成协程在「思考中」卡死无法中断（配合下方 client.chat 的取消透传）。
                 coroutineContext[Job]?.ensureActive()
                 round++
+                fire(QuroAssistantStreamEvent.RoundStarted(round))
                 // 🔧 #loop-guard：连续多轮纯工具调用保护。终端/排查类任务下，模型易反复发起
                 // 全新探测命令（签名各不相同）而永不归结结论，跑到 roundLimit（云端 2000）仍不停、
                 // 对话框持续重复「测试终端」式文本。round 达阈值后注入一次隐藏系统提示要求收尾；
@@ -492,6 +646,7 @@ class QuroAssistant(
                 //   数分钟，UI 在跑完之前一个字都拿不到，用户观感就是「不闪退但也不回复」。
                 //   现在两条路一致，本地也每 token 即时上屏。
                 val emitStreamToken: (String) -> Unit = { acc ->
+                    fire(QuroAssistantStreamEvent.TextAccumulated(acc))
                     // 首个 token：创建可见占位气泡；其后增量更新内容。
                     // 节流 emit 到 ~100ms（≈10 帧/秒）：既让 AI 回复「一点一点」顺滑冒字，
                     // 又不至于每个 token 都触发一次重组把低端机拖卡。
@@ -499,14 +654,24 @@ class QuroAssistant(
                     //   仅跳过本次 emit 而不让 streamChat 的 catch 把整段输出吞成截断文本。
                     streamedContent = acc
                     runCatching {
+                        // 思考耗时结算：首个可见 token 到达时，若思考已在计时则落一次账（与占位更新同一次写）。
+                        var thinkDur: Long? = null
+                        if (!thinkDurWritten && thinkStartMs > 0) {
+                            thinkDurWritten = true
+                            thinkDur = (System.currentTimeMillis() - thinkStartMs).coerceAtLeast(0)
+                        }
                         if (streamPlaceholderId == null) {
-                            val p = QuroMessage(role = "assistant", content = acc)
+                            val p = QuroMessage(role = "assistant", content = acc, thinkDurationMs = thinkDur ?: 0L)
                             store.add(p)
                             streamPlaceholderId = p.id
                             lastStreamEmitMs = System.currentTimeMillis()
                             emit()
                         } else {
-                            store.update(streamPlaceholderId!!) { it.copy(content = acc) }
+                            val dur = thinkDur
+                            store.update(streamPlaceholderId!!) {
+                                if (dur != null) it.copy(content = acc, thinkDurationMs = dur)
+                                else it.copy(content = acc)
+                            }
                             val now = System.currentTimeMillis()
                             if (now - lastStreamEmitMs >= 100L) {
                                 lastStreamEmitMs = now
@@ -520,7 +685,10 @@ class QuroAssistant(
                 // 思考流可能先于可见文本到达，此时先建一条空 content 占位气泡；
                 // 后续可见文本流到达时 emitStreamToken 会接着填 content（copy 只改 content，不丢 reasoning）。
                 val emitThinkingToken: (String) -> Unit = { acc ->
+                    fire(QuroAssistantStreamEvent.ThinkingAccumulated(acc))
                     runCatching {
+                        // 思考计时起点：首个思考 token 到达（仅记一次）。
+                        if (thinkStartMs == 0L) thinkStartMs = System.currentTimeMillis()
                         if (streamPlaceholderId == null) {
                             val p = QuroMessage(role = "assistant", content = "", reasoning = acc)
                             store.add(p)
@@ -570,22 +738,31 @@ class QuroAssistant(
                                 // （用户已确认手机有闪光灯且应用已获 CAMERA 权限）。
                                 // 仍排除 skill__* 技能工具与重型云端专属工具，避免 1.2B 模型工具过多卡死/乱码。
                                 val deviceToolNames = setOf(
-                                    "toggle_flashlight", "vibrate",
+                                    // 🔴 2026-11-12：toggle_flashlight 已并入 permissions（action=flashlight）。
+                                    // 白名单里写旧名会被 coreSpecs 过滤掉 → 离线模型「打开手电筒」直接失明。
+                                    "permissions",
+                                    "vibrate",
                                     "get_battery", "get_wifi_info", "get_network_info", "get_sensors",
-                                    "get_clipboard", "set_clipboard",
-                                    "list_installed_apps", "launch_app", "search_and_launch_app",
+                                    "clipboard",
+                                    "list_installed_apps", "launch_app",
                                     "get_active_notifications", "get_bluetooth_status",
                                     "get_current_time", "get_device_info", "calculate",
-                                    "speak", "stop_speak", "set_alarm",
+                                    "speak", "alarm_clock",
                                     // ACI（本地 AIDL，非云端专属）与 工作区（本地文件，非云端专属）
                                     // 必须进本地工具集，否则离线模型完全看不到这些工具 → 表现为「AI 根本不用」。
-                                    "aci_list", "aci_call",
-                                    "workspace_write", "workspace_read", "workspace_list"
+                                    // 🔴 2026-11-12：合体后唯一入口是 aci（aci_list/aci_call 已降级为
+                                    // 内部实现，不在 coreSpecs 里）；继续写旧名会被 filter 掉 → 离线模型
+                                    // 直接失明。这里必须用合体名。
+                                    "aci",
+                                    "file_write", "file_read", "list_dir"
                                 )
                                 val offlineSpecs = buildList {
                                     addAll(registry.coreSpecs().filter { it.name in deviceToolNames })
                                     if (autoSaveMemory) {
-                                        addAll(registry.fullSpecs().filter { it.name.startsWith("memory_") })
+                                        // 🔴 记忆入口合体后只剩 `memory` 一个名字。
+                                        // 原来按前缀 `memory_` 过滤，合体后一条都匹配不到，
+                                        // 于是「离线 + 自动存记忆」组合下离线模型根本没有记忆工具。
+                                        addAll(registry.fullSpecs().filter { it.name == "memory" })
                                     }
                                 }
                                 if (offlineSpecs.isNotEmpty()) QuroLocalToolsCodec.encodeTools(offlineSpecs) else null
@@ -597,22 +774,16 @@ class QuroAssistant(
                         )
                     } else {
                         val streaming = stream
-                        client.chat(
-                            baseUrl = cfg.baseUrl,
-                            apiKey = cfg.apiKey,
-                            model = cfg.model,
-                            messages = llmMessages,
+                        chatCloudWithFailover(
+                            context = context,
+                            cfg = cfg,
+                            llmMessages = llmMessages,
                             temperature = effTemperature,
                             maxTokens = effMaxTokens,
-                            // N1：provider 参与家族判定（同一模型名在不同网关字段不同）
-                            provider = cfg.provider,
-                            thinkingLevel = reasoningLevel,
-                            tools = if (activeToolRouter != null) activeToolRouter.activeSpecs() else agentAwareSpecs,
+                            reasoningLevel = reasoningLevel,
+                            tools = if (activeToolRouter != null) activeToolRouter.activeSpecs() else categoryAwareSpecs,
                             stream = streaming,
-                            // 注意：v384 已根除重组期重编译正则的 ANR 真凶，此处无需再用 500ms 粗节流保命。
                             onToken = if (streaming) emitStreamToken else null,
-                            // 🧠 补齐云模型流式思考上屏通道（此前只有本地路径有，云端被简化掉了）。
-                            // 与 emitThinkingToken 对称：思考先到 → 建 reasoning 占位；content 到达 → 填充正文。
                             onThinking = if (streaming) emitThinkingToken else null,
                         )
                     }
@@ -650,6 +821,9 @@ class QuroAssistant(
 
                 when (result) {
                     is QuroLlmResult.Text -> {
+                        // 归因原料：这一帧的停止原因与用量。多轮里后面若还有帧会覆盖它，
+                        // 最终留下的是「决定这一轮如何结束」的那一帧。
+                        lastTurnMeta = result.meta
                         // 🛡️ 内容提取：只取模型返回的正式 content；reasoning 绝不进 content。
                         //   此前 content=reasoning 导致「思考 HTML 同时出现在正文气泡和 ThinkBubble」。
                         //   reasoning 仅通过 reasoning 字段传递，由 ChatScreen 的 ThinkBubble 按需渲染。
@@ -720,6 +894,9 @@ class QuroAssistant(
                         return lastText
                     }
                     is QuroLlmResult.ToolCalls -> {
+                        // 归因原料：工具轮的停止原因同样要留痕（length 出现在这里，
+                        // 意味着 tool_calls 的 arguments 很可能被切在半途）。
+                        lastTurnMeta = result.meta
                         // 死循环检测在下方 sig 计算处与 while 末尾统一处理（按「签名是否原地重复」判定，
                         // 不按单轮有无文本，避免误杀 AI 修 bug 等合法长任务）。
                         // 同一轮可能返回多个 tool_call（模型批量并发调用）。
@@ -763,6 +940,42 @@ class QuroAssistant(
                             store.remove(streamPlaceholderId!!)
                             streamPlaceholderId = null
                         }
+                        // 🔴 2026-11-02 防「思考无限堆叠」：用户截图实证 —— 展开思考区后是
+                        // 316~336+ 条几乎相同的「好的，让我执行。/ 我需要先打开微信。让我执行。…」。
+                        // 原因是每一轮工具调用都把 reasoning 存成一条独立消息，模型循环多少轮就堆多少条。
+                        // 处理：
+                        //   ① 相邻工具轮前缀正文相同 → 删旧的（只留最新一条，界面不重复）
+                        //   ② 工具轮思考只保留最近若干步，更早的清空 —— 用户要看的是「现在在干什么」，
+                        //      不是几百条流水账；真正需要复盘的时候有 QuroAgentTrace。
+                        if (!result.content.isNullOrBlank()) {
+                            runCatching {
+                                val last = store.all().lastOrNull()
+                                if (last != null &&
+                                    last.role == "assistant" &&
+                                    last.toolCalls != null &&
+                                    last.content.trim() == result.content.trim()
+                                ) {
+                                    store.remove(last.id)
+                                }
+                            }
+                        }
+                        runCatching {
+                            // 🔴 限定在**本轮**内：旧实现 store.all() 全库过滤，超过 8 条就把
+                            //   **历史回合**的思考也清空（store.update 直接改旧消息并落盘，
+                            //   不可逆）—— 打开旧对话时以往显示过的思考行消失/缩水。
+                            //   「只留最近 N 步」防的是本轮内无限堆叠，作用域只能是本轮：
+                            //   本轮起点 = 最后一条 user 消息（含 hidden 的 [第N轮] 注入）之后。
+                            val all = store.all()
+                            val turnStart = all.indexOfLast { it.role == "user" } + 1
+                            val toolThink = all.drop(turnStart).filter {
+                                it.role == "assistant" && it.toolCalls != null && !it.reasoning.isNullOrBlank()
+                            }
+                            if (toolThink.size > TOOL_THINK_KEEP) {
+                                toolThink.dropLast(TOOL_THINK_KEEP).forEach { m ->
+                                    store.update(m.id) { it.copy(reasoning = null) }
+                                }
+                            }
+                        }
                         store.add(assistantMsg)
                         emit()
                         // 🔧 回复-边执行：工具调用轮若模型没给「前缀回复」（如"好的，我来查一下…"），
@@ -783,6 +996,13 @@ class QuroAssistant(
                         // 轨迹：把工具调用作为「行动」写入 AI 执行轨迹总线（终端改造后的可视化数据源）
                         callsWithId.forEach { c ->
                             QuroAgentTrace.action("tool", "调用 ${c.name}", c.arguments)
+                            fire(
+                                QuroAssistantStreamEvent.ToolStarted(
+                                    callId = c.id,
+                                    name = c.name,
+                                    argsPreview = c.arguments.take(240),
+                                )
+                            )
                         }
                         if (roundReasoning != null) {
                             // ⚠️ 清洗思考文本里的 HTML 标签，避免原始 ``/`` 等泄漏到「执行轨迹」面板
@@ -796,6 +1016,9 @@ class QuroAssistant(
                         // 工具执行异常不得上抛：降级为每个 call 各一条错误结果，保持 id 配对正确，
                         // 让 LLM 能看到错误并自行兜底答复。
                         val t0 = System.currentTimeMillis()
+                        // tool_router(action=call) 转发后的真实目标名，按外层 call id 索引：
+                        // 结果信封要显示真实执行的工具，加载标记也只能在成功后写。
+                        val forwardedTargets = HashMap<String, String>()
                         // 🔧 渐进式工具披露：tool_router 调用由 router 处理（返回目录/加载工具），
                         // 不进 engine.execute（它不是真实可执行工具）。其余正常执行。
                         val hasSubAgent = callsWithId.any { it.name == SUBAGENT_TOOL_NAME }
@@ -804,7 +1027,44 @@ class QuroAssistant(
                             val normalCalls = ArrayList<QuroToolCall>()
                             callsWithId.forEach { c ->
                                 when (c.name) {
-                                    "tool_router" -> byId[c.id] = QuroToolResult(c.name, activeToolRouter!!.handle(c.name, c.arguments))
+                                    "tool_router" -> {
+                                        // 发现与调用合并：action=call 直接转成一次真实工具执行，
+                                        // 仍走 engine.execute（审批 / 超时 / 并发调度全部沿用），
+                                        // 不再让模型「查一轮、加载一轮、第三轮才能动手」。
+                                        val args = runCatching { org.json.JSONObject(c.arguments) }
+                                            .getOrElse { org.json.JSONObject() }
+                                        if (args.optString("action").equals("call", ignoreCase = true)) {
+                                            val forwarded = QuroToolRouter.parseForwardCall(args)
+                                            if (forwarded == null) {
+                                                byId[c.id] = QuroToolResult.Failed(
+                                                    "bad_arguments", "call 需要 name（工具名）与 arguments（参数对象）"
+                                                )
+                                            } else {
+                                                val (target, targetArgs) = forwarded
+                                                // 只放行本轮目录里可见、且注册表里确有实现的目标：
+                                                // 否则被人格分类屏蔽/刻意隐藏的工具能借路由通道绕过裁剪。
+                                                val allowed = activeToolRouter?.isCallableTarget(target) == true &&
+                                                    QuroToolRegistry.active?.get(target) != null
+                                                if (!allowed) {
+                                                    byId[c.id] = QuroToolResult.Failed(
+                                                        "tool_not_available",
+                                                        "工具「$target」不在当前可用清单中。先用 " +
+                                                            "match_intent(intent=...) 或 list_tools(category=...) 查真实工具名。",
+                                                    )
+                                                } else {
+                                                    // 保留原 call id，结果才能回填到这条调用上。
+                                                    normalCalls.add(c.copy(name = target, arguments = targetArgs))
+                                                    forwardedTargets[c.id] = target
+                                                }
+                                            }
+                                        } else {
+                                            byId[c.id] = QuroToolResult(
+                                                c.name,
+                                                activeToolRouter?.handle(c.name, c.arguments)
+                                                    ?: "工具路由未就绪",
+                                            )
+                                        }
+                                    }
                                     SUBAGENT_TOOL_NAME -> byId[c.id] = QuroToolResult(c.name, runSubAgent(c.arguments, cfg, context, effTemperature, effMaxTokens))
                                     else -> normalCalls.add(c)
                                 }
@@ -822,7 +1082,14 @@ class QuroAssistant(
                                         )
                                         }
                                     }
-                                    .forEachIndexed { i, r -> byId[normalCalls[i].id] = r }
+                                    .forEachIndexed { i, r ->
+                                        val id = normalCalls[i].id
+                                        byId[id] = r
+                                        // 只有真正执行成功才标记「已加载」：审批被拒、超时、
+                                        // 目标不存在时不能把名字写进下一轮的 tools 字段。
+                                        val target = forwardedTargets[id]
+                                        if (target != null && r.ok) activeToolRouter?.markLoaded(target)
+                                    }
                             }
                             // N4：「无结果」是闭环内部的配平兜底，同样按失败回喂，避免模型收到一句
                             // 无从下手的「无结果」后开始盲目重试。
@@ -923,7 +1190,7 @@ class QuroAssistant(
                                     role = "tool",
                                     // 工具与环境层出口：模型看到的统一信封；
                                     // 头部工具名取 call.name（Error 工厂把 r.name 写成了 "error"）
-                                    content = QuroToolEnvelope.of(call.name, r),
+                                    content = QuroToolEnvelope.of(forwardedTargets[call.id] ?: call.name, r),
                                     toolCallId = call.id,
                                     toolLabel = r.name,
                                     hidden = true,
@@ -973,6 +1240,14 @@ class QuroAssistant(
                         // 轨迹：把工具执行结果写入总线
                         callsWithId.zip(results).forEach { (c, r) ->
                             QuroAgentTrace.result("tool", c.name, r.result)
+                            fire(
+                                QuroAssistantStreamEvent.ToolFinished(
+                                    callId = c.id,
+                                    name = c.name,
+                                    resultSummary = r.result.take(240),
+                                    success = r.ok,
+                                )
+                            )
                         }
                         // 🔁 工具调用重复 → 区分「成功重复」与「失败重试」（非代码强制中断）：
                         // 模型「连续请求完全相同的同一组工具调用」（name+arguments 一致）本身不等于出错——
@@ -987,6 +1262,28 @@ class QuroAssistant(
             val hitWindow = recentSigs.contains(sig)
             if (hitWindow) {
                 loopRepeatStreak++
+                // 🔴 2026-11-02 修「AI 一直卡在思考、反复循环同一个思考」的真根因：
+                // 下面的 `sig == prevCallSig` 只跟**上一轮**比，模型在 A→B→A→B 之间来回打转时
+                // 每轮签名都和上一轮不同 → repeatStreak 永不增长 → **全程收不到任何提示**，
+                // 只能一路空转到硬阈值被掐死。用户看到的就是「同一个思考无限循环」。
+                // 这里补上窗口重复的干预：第 3 次命中就明确告诉它「你在原地打转」并给出路，
+                // 让它有机会自己换方法或直接收尾 —— 先修，8 次仍不改才兜底停止。
+                if (loopRepeatStreak == 3 && warnedForLoopSig != sig) {
+                    warnedForLoopSig = sig
+                    val repeated = result.calls.joinToString("、") { it.name }.ifBlank { "同一批工具" }
+                    store.add(
+                        QuroMessage(
+                            role = "system",
+                            content = "[系统提示] 你最近几轮在**反复执行同一批调用**（$repeated，参数也相同），" +
+                                "但界面/结果没有因此推进 —— 这是原地打转，不是进展。" +
+                                "请立刻停下来判断：① 这条路是不是根本走不通（权限/元素不存在/页面结构不对）？" +
+                                "② 有没有另一条路（换工具、换入口、改用截图判断）？" +
+                                "③ 如果已有足够信息，直接给出结论。**不要再用相同参数调用同一个工具。**",
+                            hidden = true,
+                        ),
+                    )
+                    emit()
+                }
             } else {
                 loopRepeatStreak = 0
                 loopSegmentHadText = false
@@ -1058,10 +1355,18 @@ class QuroAssistant(
                     }
                 }
             }
-            // 🔧 死循环兜底：连续 30 轮工具调用「命中近期窗口（原地打转）」且全程无最终文本 → 确认真·死循环，停止。
-            // 合法长任务（修 bug/多步探索）不断发出新签名调用 → loopRepeatStreak 持续归零 → 不会被误杀。
-            if (loopRepeatStreak >= 30 && !loopSegmentHadText) {
-                lastText = "⚠️ 检测到工具调用陷入循环（反复执行相同操作且无进展），已停止以避免卡死。可调整指令或简化任务后重试。"
+            // 🔧 死循环兜底：连续 8 轮工具调用「命中近期窗口（原地打转）」就停止。
+            //
+            // 🔴 2026-11-02 修「AI 一直卡在思考、反复循环同一段思考」：
+            // 原条件是 `loopRepeatStreak >= 30 && !loopSegmentHadText`，问题有两层：
+            //   ① 阈值 30 太高 —— 每轮几秒，用户要等好几分钟，观感上就是「永远在思考」；
+            //   ② `!loopSegmentHadText` 让检测**几乎永不触发** —— 模型每轮都会吐一段思考文本，
+            //      这个标志恒为 true，于是检测形同虚设，只能一路跑到 round 80 才强停。
+            // 现在：思考文本**不算有效进展**（原地打转时它每轮都会重复同样的废话），
+            // 只要有 8 轮签名重复就认定循环并立即收尾。
+            if (loopRepeatStreak >= 8) {
+                lastText = "⚠️ 检测到工具调用陷入循环（连续 8 轮重复相同操作、没有新进展），已停止以避免卡死。" +
+                    "可以换个说法或把任务拆小后重试。"
                 val ph = streamPlaceholderId
                 if (ph != null) runCatching { store.update(ph) { it.copy(content = lastText) } }
                 else store.add(QuroMessage(role = "assistant", content = lastText))
@@ -1155,10 +1460,10 @@ class QuroAssistant(
                                     )
                                 )
                                 emit()
-                                OrchestrationTrace.execute("web_search", "自由编排·联网查证", q.take(80))
+                                OrchestrationTrace.execute("web", "自由编排·联网查证", q.take(80))
                                 ToolOutcome.Success(bundle.context)
                             } else {
-                                OrchestrationTrace.execute("web_search", "自由编排·联网查证为空", q.take(80))
+                                OrchestrationTrace.execute("web", "自由编排·联网查证为空", q.take(80))
                                 ToolOutcome.Success("（联网查询未获得可用结果，请基于已有知识作答）")
                             }
                         }
@@ -1393,9 +1698,12 @@ class QuroAssistant(
     private val SUBAGENT_SAFE_TOOLS = setOf(
         "get_current_time", "calculate", "get_device_info", "get_battery",
         "get_network_info", "get_wifi_info",
-        "web_search", "read_url", "http_request",
-        "knowledge_search", "knowledge_rag_search", "memory_search",
-        "read_text_file", "browse_files", "list_files", "file_read", "file_info", "find_files",
+        // 🔴 2026-11-12：web_search / read_url 已并入 web，memory_search / knowledge_rag_search /
+        // knowledge_manage 已并入 memory。白名单里留着旧名 = 子智能体这两大类能力被静默丢弃
+        // （specs 里根本没有这些名字，filter 后为空），表现为「子智能体不会上网、不会查记忆」。
+        "web", "http_request",
+        "memory", "knowledge_search",
+        "file_read", "list_dir", "file_info",
         "github_search", "github_read", "crossref_search",
     )
 
@@ -1513,17 +1821,26 @@ class QuroAssistant(
                     // 工具调用也要逐条进对话框：用户要看到子智能体「干了什么」，
                     // 而不只是它调用后的结论。
                     publish(res.content ?: "", res.reasoning, toolCalls = calls)
+                    // 同一响应里的多个调用整批交给引擎，与主循环一致：只读并发、写串行、
+                    // 共用整轮时间预算。旧实现逐个 execute，把一次批量拆成 N 次独立调度。
+                    val safeCalls = calls.filter { it.name in SUBAGENT_SAFE_TOOLS }
+                    val safeResults: List<QuroToolResult> = if (safeCalls.isEmpty()) {
+                        emptyList()
+                    } else {
+                        runCatching { engine.execute(context, safeCalls) }
+                            // 用户停止原样上抛，不吞成错误结果。
+                            .getOrElse { e ->
+                                if (e is CancellationException) throw e
+                                safeCalls.map { QuroToolResult.Error("子智能体工具执行异常：${e.message}") }
+                            }
+                    }
+                    var safeIdx = 0
                     val results = calls.map { c ->
-                        if (c.name in SUBAGENT_SAFE_TOOLS) {
-                            runCatching { engine.execute(context, listOf(c)) }
-                                // 🔴 issue #11 问题 8：用户停止原样上抛，不吞成错误结果。
-                                .getOrElse { e ->
-                                    if (e is CancellationException) throw e
-                                    listOf(QuroToolResult.Error("子智能体工具执行异常：${e.message}"))
-                                }
-                                .firstOrNull() ?: QuroToolResult.Error("子智能体工具无结果")
-                        } else {
+                        if (c.name !in SUBAGENT_SAFE_TOOLS) {
                             QuroToolResult.Error("子智能体无权使用该工具：${c.name}")
+                        } else {
+                            val i = safeIdx++
+                            safeResults.getOrElse(i) { QuroToolResult.Error("子智能体工具无结果") }
                         }
                     }
                     // 🔴 回灌前短路：用户已停止生成时，子智能体的工具结果同样不回灌，

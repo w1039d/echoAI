@@ -94,6 +94,16 @@ class CanvasTerminalView @JvmOverloads constructor(
     
     // 输入回调
     private var inputCallback: ((String) -> Unit)? = null
+
+    // ── 鼠标/滚轮手势状态（2026-10-30 对照 AOSP Terminal 补齐）──
+    /** 两指滑动的上一次中点 Y（NaN = 当前没有两指手势）。 */
+    private var twoFingerLastY = Float.NaN
+    /** 滚轮步进累计（凑够一行高才发一次，避免高频小抖动刷屏）。 */
+    private var wheelAccum = 0f
+    /** 长按进入的鼠标拖拽是否进行中。 */
+    private var mouseDragActive = false
+    private var mouseLastRow = -1
+    private var mouseLastCol = -1
     
     // 缓存终端尺寸，避免重复调用
     private var cachedRows = 0
@@ -130,7 +140,7 @@ class CanvasTerminalView @JvmOverloads constructor(
             onScroll = { _, distanceY ->
                 if (!selectionManager.hasSelection()) {
                     scrollOffsetY += distanceY
-                    scrollOffsetY = scrollOffsetY.coerceAtLeast(0f)
+                    clampScrollOffset()
                     requestRender()
                 }
             },
@@ -145,7 +155,21 @@ class CanvasTerminalView @JvmOverloads constructor(
                 }
             },
             onLongPress = { x, y ->
-                startTextSelection(x, y)
+                // 应用开了 1002+（要拖动事件）时，长按是「进入鼠标拖拽」而不是选文本——
+                // 与 AOSP Terminal 的 contextmenu→mousedown 映射同义：vim/htop 里要能按住拖。
+                val emu = emulator
+                if (emu != null && emu.mouseTracking >= 1002) {
+                    // 鼠标事件用「窗口内相对行号」（0..可见行-1），
+                    // 不能混入历史偏移，否则 vim/htop 收到的行号错位。
+                    val (row, col) = viewportCoordsAt(x, y)
+                    mouseLastRow = row
+                    mouseLastCol = col
+                    mouseDragActive = true
+                    inputCallback?.invoke(emu.encodeMouse(0, col, row, press = true))
+                    requestRender()
+                } else {
+                    startTextSelection(x, y)
+                }
             }
         )
     }
@@ -224,7 +248,7 @@ class CanvasTerminalView @JvmOverloads constructor(
             onScroll = { _, distanceY ->
                 if (!selectionManager.hasSelection()) {
                     scrollOffsetY += distanceY
-                    scrollOffsetY = scrollOffsetY.coerceAtLeast(0f)
+                    clampScrollOffset()
                     requestRender()
                 }
             },
@@ -232,7 +256,21 @@ class CanvasTerminalView @JvmOverloads constructor(
                 // 双击选择单词（可选实现）
             },
             onLongPress = { x, y ->
-                startTextSelection(x, y)
+                // 应用开了 1002+（要拖动事件）时，长按是「进入鼠标拖拽」而不是选文本——
+                // 与 AOSP Terminal 的 contextmenu→mousedown 映射同义：vim/htop 里要能按住拖。
+                val emu = emulator
+                if (emu != null && emu.mouseTracking >= 1002) {
+                    // 鼠标事件用「窗口内相对行号」（0..可见行-1），
+                    // 不能混入历史偏移，否则 vim/htop 收到的行号错位。
+                    val (row, col) = viewportCoordsAt(x, y)
+                    mouseLastRow = row
+                    mouseLastCol = col
+                    mouseDragActive = true
+                    inputCallback?.invoke(emu.encodeMouse(0, col, row, press = true))
+                    requestRender()
+                } else {
+                    startTextSelection(x, y)
+                }
             }
         )
     }
@@ -371,9 +409,47 @@ class CanvasTerminalView @JvmOverloads constructor(
     }
     
     // === 核心渲染方法 ===
+
+    /**
+     * 计算当前滚动状态下的起始 buffer 行号（底部对齐滚动模型）。
+     *
+     * 数据源 = transcript 历史 + 当前屏。scrollOffsetY=0 时返回
+     * `bufferSize - visibleRows`（当前屏幕底部）；上滑时 scrollOffsetY 增大，
+     * 起始行继续前移，逐屏回看历史。所有需要行映射的地方（drawTerminal /
+     * drawCursor / drawSelection / screenToTerminalCoords）必须统一走这里，
+     * 否则滚动时光标/选择区会与文字行错位。
+     */
+    private fun computeStartRow(bufferSize: Int, visibleRows: Int, charHeight: Float): Int {
+        val maxScroll = ((bufferSize - visibleRows) * charHeight).coerceAtLeast(0f)
+        // 任何调用方都要统一约束滚动范围，避免 drawCursor/drawSelection
+        // 各自 clamp 不一致导致像素偏移。
+        scrollOffsetY = scrollOffsetY.coerceIn(0f, maxScroll)
+        val scrollRows = (scrollOffsetY / charHeight).toInt()
+        return max(0, bufferSize - visibleRows - scrollRows)
+    }
+
+    /**
+     * 把手势产生的滚动偏移约束到合法范围（[0, 最大可滚像素]）。
+     * 底部对齐模型下 scrollOffsetY=0 即当前屏，增大则回看历史；
+     * 数据源总行数 ≤ 可见行数时最大滚动为 0。
+     */
+    private fun clampScrollOffset() {
+        val emu = emulator ?: run {
+            scrollOffsetY = scrollOffsetY.coerceAtLeast(0f)
+            return
+        }
+        val buffer = emu.getScreenContentWithHistory()
+        val charHeight = textMetrics.charHeight.coerceAtLeast(1f)
+        val visibleRows = ((height - config.paddingTop - config.paddingBottom) / charHeight).toInt() + 1
+        val maxScroll = ((buffer.size - visibleRows) * charHeight).coerceAtLeast(0f)
+        scrollOffsetY = scrollOffsetY.coerceIn(0f, maxScroll)
+    }
     
     private fun drawTerminal(canvas: Canvas) {
-        val buffer = emulator?.getScreenContent() ?: return
+        val emu = emulator ?: return
+        // 🔴 用「历史 + 当前屏」作为渲染数据源：终端输出超过一屏后，
+        // 用户可上滑回看历史（旧实现只有当前屏，滚动无内容可看）。
+        val buffer = emu.getScreenContentWithHistory()
         
         // 清空背景
         canvas.drawColor(config.backgroundColor)
@@ -390,7 +466,13 @@ class CanvasTerminalView @JvmOverloads constructor(
         // 计算可见区域（用去掉上下内边距后的可用高度）
         val availHeight = (canvas.height - config.paddingTop - config.paddingBottom).coerceAtLeast(1f)
         val visibleRows = (availHeight / charHeight).toInt() + 1
-        val startRow = (scrollOffsetY / charHeight).toInt()
+        // 🔴 底部对齐滚动模型（修复滚动方向反转）：
+        // 数据源 = transcript 历史 + 当前屏。scrollOffsetY=0 时必须显示「当前屏幕底部」
+        // （startRow = buffer.size - visibleRows），而不是历史顶部。
+        // 用户上滑（scrollOffsetY 增大）时 startRow 前移，逐屏回看历史。
+        val maxScroll = ((buffer.size - visibleRows) * charHeight).coerceAtLeast(0f)
+        scrollOffsetY = scrollOffsetY.coerceIn(0f, maxScroll)
+        val startRow = computeStartRow(buffer.size, visibleRows, charHeight)
         val endRow = min(startRow + visibleRows, buffer.size)
         
         // 绘制每一行
@@ -410,7 +492,7 @@ class CanvasTerminalView @JvmOverloads constructor(
         }
         
         // 绘制光标（闪烁可见时才绘制）
-        if (cursorBlinkVisible && emulator?.isCursorVisible() == true) {
+        if (cursorBlinkVisible && emu.isCursorVisible()) {
             drawCursor(canvas, charWidth, charHeight)
         }
     }
@@ -438,16 +520,18 @@ class CanvasTerminalView @JvmOverloads constructor(
 
         for (col in line.indices) {
             val termChar = line[col]
+            // 🔴 背景色用反转后的有效值（SGR 7 反色时 fg/bg 互换）
+            val bgColor = termChar.attributes.getEffectiveBackground()
 
             // 批量绘制相同背景色
-            if (termChar.bgColor != config.backgroundColor) {
-                if (currentBgColor != termChar.bgColor) {
+            if (bgColor != config.backgroundColor) {
+                if (currentBgColor != bgColor) {
                     // 绘制之前的背景
                     currentBgColor?.let {
                         bgPaint.color = it
                         canvas.drawRect(bgStartX, y, x, y + charHeight, bgPaint)
                     }
-                    currentBgColor = termChar.bgColor
+                    currentBgColor = bgColor
                     bgStartX = x
                 }
             } else {
@@ -482,7 +566,10 @@ class CanvasTerminalView @JvmOverloads constructor(
                     val actualW = textPaint.measureText(termChar.char.toString())
                     val drawX = if (actualW >= 2 * charWidth - 1f) x
                                 else x + (2 * charWidth - actualW) / 2f
-                    canvas.drawText(termChar.char.toString(), drawX, y + baseline, textPaint)
+                    // 🔴 闪烁字符在光标「灭」阶段隐藏文本
+                    if (!(termChar.isBlinking && !cursorBlinkVisible)) {
+                        canvas.drawText(termChar.char.toString(), drawX, y + baseline, textPaint)
+                    }
                     runStart = col + 1
                 }
                 else -> {
@@ -534,7 +621,12 @@ class CanvasTerminalView @JvmOverloads constructor(
         applyCharStyle(head)
 
         val runX = startX + runStart * charWidth
-        canvas.drawText(text, 0, text.length, runX, y + baseline, textPaint)
+        // 🔴 闪烁字符（SGR 5/6）：光标「灭」阶段隐藏文本（只留背景），
+        // 与光标闪烁共用 cursorBlinkVisible 周期。ls 的 blink 链接、vim 高亮依赖此行为。
+        val blinkHidden = head.isBlinking && !cursorBlinkVisible
+        if (!blinkHidden) {
+            canvas.drawText(text, 0, text.length, runX, y + baseline, textPaint)
+        }
 
         val runWidth = (runEnd - runStart) * charWidth
         if (head.isUnderline) {
@@ -553,7 +645,12 @@ class CanvasTerminalView @JvmOverloads constructor(
     private fun applyCharStyle(termChar: TerminalChar) {
         textMetrics.applyStyle(termChar.isBold, termChar.isItalic)
 
-        var fgColor = termChar.fgColor
+        // 🔴 反色（inverse）必须前景/背景互换：xterm 标准里 SGR 7 是交换 fg/bg。
+        // 旧实现只反转了前景色（fgColor = bgColor），背景色没反转，
+        // 导致 vim 选中态 / htop 高亮 / ls 目录色块等反色区域显示错误。
+        // 这里用 TextAttributes.getEffectiveForeground() 取反转后的前景，
+        // 背景反转由 drawLine 的背景批量绘制处理（用 getEffectiveBackground()）。
+        var fgColor = termChar.attributes.getEffectiveForeground()
         if (termChar.isDim) {
             // 使颜色变暗
             fgColor = Color.argb(
@@ -562,10 +659,6 @@ class CanvasTerminalView @JvmOverloads constructor(
                 Color.green(fgColor),
                 Color.blue(fgColor)
             )
-        }
-        if (termChar.isInverse) {
-            // 反转前景和背景色
-            fgColor = termChar.bgColor
         }
 
         textPaint.color = fgColor
@@ -582,12 +675,25 @@ class CanvasTerminalView @JvmOverloads constructor(
     }
     
     private fun drawCursor(canvas: Canvas, charWidth: Float, charHeight: Float) {
+        val emu = emulator ?: return
+        val buffer = emu.getScreenContentWithHistory()
+        val rows = cachedRows.coerceAtLeast(1)
+        val cols = cachedCols.coerceAtLeast(1)
         // deferred wrap 时光标列可能等于 screenWidth（越界一格），绘制时收敛到最后一列
-        val cursorX = (emulator?.getCursorX() ?: 0).coerceAtMost(cachedCols - 1)
-        val cursorY = (emulator?.getCursorY() ?: 0).coerceAtMost(cachedRows - 1)
+        val cursorX = (emu.getCursorX()).coerceIn(0, cols - 1)
+        val cursorY = (emu.getCursorY()).coerceIn(0, rows - 1)
 
+        // 🔴 底部对齐滚动模型：光标行号（0-based，相对当前屏幕）需要换算成
+        // 「历史+当前屏」联合缓冲中的行号，再与 drawTerminal 的行循环公式保持一致：
+        //   y = padTop + (rowInBuffer - startRow) * charHeight - (scrollOffsetY % charHeight)
+        // 旧实现直接 cursorY * charHeight - scrollOffsetY，滚动时与文字行错位
+        // （差 scrollOffsetY % charHeight 的偏移），光标会浮在文字行之间。
+        val visibleRows = rows
+        val totalRows = buffer.size
+        val startRow = computeStartRow(totalRows, visibleRows, charHeight)
+        val rowInBuffer = (totalRows - visibleRows) + cursorY
+        val y = config.paddingTop + (rowInBuffer - startRow) * charHeight - (scrollOffsetY % charHeight)
         val x = config.paddingLeft + cursorX * charWidth
-        val y = config.paddingTop + cursorY * charHeight - scrollOffsetY
 
         // 绘制光标方块
         canvas.drawRect(x, y, x + charWidth, y + charHeight, cursorPaint)
@@ -595,20 +701,28 @@ class CanvasTerminalView @JvmOverloads constructor(
     
     private fun drawSelection(canvas: Canvas, charWidth: Float, charHeight: Float) {
         val selection = selectionManager.selection?.normalize() ?: return
-        
+        val emu = emulator ?: return
+        val buffer = emu.getScreenContentWithHistory()
+
+        // 当前可见区域从 startRow 开始（与 drawTerminal 的行循环一致），
+        // 选择高亮的 y 必须用 (row - startRow) 偏移，否则与文字行错位。
+        val visibleRows = ((canvas.height - config.paddingTop - config.paddingBottom) / charHeight).toInt() + 1
+        val startRow = computeStartRow(buffer.size, visibleRows, charHeight)
+
         for (row in selection.startRow..selection.endRow) {
-            val y = config.paddingTop + row * charHeight - scrollOffsetY
-            
+            if (row >= buffer.size) break
+            val y = config.paddingTop + (row - startRow) * charHeight - (scrollOffsetY % charHeight)
+
             val startCol = if (row == selection.startRow) selection.startCol else 0
             val endCol = if (row == selection.endRow) {
                 selection.endCol
             } else {
-                emulator?.getScreenContent()?.getOrNull(row)?.size ?: 0
+                buffer.getOrNull(row)?.size ?: 0
             }
-            
+
             val x1 = config.paddingLeft + startCol * charWidth
             val x2 = config.paddingLeft + (endCol + 1) * charWidth
-            
+
             canvas.drawRect(x1, y, x2, y + charHeight, selectionPaint)
         }
     }
@@ -616,6 +730,70 @@ class CanvasTerminalView @JvmOverloads constructor(
     // === 触摸事件处理 ===
     
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // ── 应用开了鼠标上报时（vim / htop / less 等 TUI），两指滑动必须变成滚轮 ──
+        // 2026-10-30 对照 AOSP Terminal 的 touch_to_mouse_handler 补齐：
+        // 它把「两指滑动」合成 WheelEvent，把「长按后的拖动」合成 mousedown/mousemove/mouseup。
+        // 我们原来的手势只滚本地 scrollback，TUI 里毫无反应（用户会以为终端坏了）。
+        val emu = emulator
+        if (emu != null && emu.mouseTracking != 0 && event.pointerCount >= 2) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_MOVE -> {
+                    val y = (event.getY(0) + event.getY(1)) / 2f
+                    if (twoFingerLastY.isNaN()) {
+                        twoFingerLastY = y
+                    } else {
+                        // 手指上滑 ⇒ delta>0 ⇒ 滚轮向下（与 AOSP 的 deltaY 口径一致）
+                        wheelAccum += twoFingerLastY - y
+                        twoFingerLastY = y
+                        val step = textMetrics.charHeight.coerceAtLeast(1f)
+                        var guard = 0
+                        while (wheelAccum >= step && guard++ < 8) {
+                            sendWheel(down = true, x = event.getX(0), y = y)
+                            wheelAccum -= step
+                        }
+                        while (wheelAccum <= -step && guard++ < 8) {
+                            sendWheel(down = false, x = event.getX(0), y = y)
+                            wheelAccum += step
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.pointerCount <= 2) {
+                        twoFingerLastY = Float.NaN
+                        wheelAccum = 0f
+                    }
+                    return true
+                }
+                else -> {}
+            }
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            twoFingerLastY = Float.NaN
+            wheelAccum = 0f
+        }
+
+        // ── 长按进入的鼠标拖拽（app 请求了 1002+ 才走这条，否则仍是文本选择）──
+        if (mouseDragActive) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    // 鼠标拖拽同样用「窗口内相对行号」，与 TUI 应用的屏幕坐标系一致
+                    val (row, col) = viewportCoordsAt(event.x, event.y)
+                    if (row != mouseLastRow || col != mouseLastCol) {
+                        mouseLastRow = row
+                        mouseLastCol = col
+                        emu?.let { inputCallback?.invoke(it.encodeMouse(32, col, row, true)) }
+                    }
+                    if (event.actionMasked != MotionEvent.ACTION_MOVE) {
+                        emu?.let { inputCallback?.invoke(it.encodeMouse(0, col, row, false)) }
+                        mouseDragActive = false
+                    }
+                    requestRender()
+                    return true
+                }
+            }
+        }
+
         val handled = gestureHandler.onTouchEvent(event)
         
         // 单击时请求焦点并显示输入法（全屏模式下）
@@ -644,13 +822,44 @@ class CanvasTerminalView @JvmOverloads constructor(
         
         return handled || super.onTouchEvent(event)
     }
+
+    /** 发一次滚轮事件（xterm 约定：64=上滚，65=下滚）。 */
+    private fun sendWheel(down: Boolean, x: Float, y: Float) {
+        val emu = emulator ?: return
+        val (row, col) = viewportCoordsAt(x, y)
+        inputCallback?.invoke(emu.encodeMouse(if (down) 65 else 64, col, row, press = true))
+    }
     
     /**
-     * 屏幕坐标转换为终端坐标
+     * 屏幕坐标转换为「历史+当前屏」联合缓冲中的绝对行号。
+     *
+     * 底部对齐模型：屏幕第 0 行 = buffer 的 startRow（由 scrollOffsetY 决定）。
+     * 文本选择、长按选词使用此方法，返回的行号可直接索引联合缓冲。
      */
     private fun screenToTerminalCoords(x: Float, y: Float): Pair<Int, Int> {
-        val row = ((y + scrollOffsetY - config.paddingTop) / textMetrics.charHeight).toInt()
-        val col = ((x - config.paddingLeft) / textMetrics.charWidth).toInt()
+        val emu = emulator ?: return Pair(0, 0)
+        val buffer = emu.getScreenContentWithHistory()
+        val charWidth = textMetrics.charWidth
+        val charHeight = textMetrics.charHeight
+        val visibleRows = ((height - config.paddingTop - config.paddingBottom) / charHeight).toInt() + 1
+        val startRow = computeStartRow(buffer.size, visibleRows, charHeight)
+        val row = startRow + ((y - config.paddingTop) / charHeight).toInt()
+        val col = ((x - config.paddingLeft) / charWidth).toInt()
+        return Pair(row.coerceIn(0, buffer.size - 1), col.coerceAtLeast(0))
+    }
+
+    /**
+     * 屏幕坐标转换为「窗口内相对行号」（0..可见行数-1）。
+     *
+     * 鼠标/滚轮事件（encodeMouse）要求行号相对当前终端窗口，不能混入
+     * 历史偏移，否则 vim/htop 收到的行号错位。文本选择则用
+     * [screenToTerminalCoords]（绝对行号）。
+     */
+    private fun viewportCoordsAt(x: Float, y: Float): Pair<Int, Int> {
+        val charWidth = textMetrics.charWidth.coerceAtLeast(1f)
+        val charHeight = textMetrics.charHeight.coerceAtLeast(1f)
+        val row = ((y - config.paddingTop) / charHeight).toInt().coerceAtLeast(0)
+        val col = ((x - config.paddingLeft) / charWidth).toInt().coerceAtLeast(0)
         return Pair(row, col)
     }
     
@@ -703,7 +912,8 @@ class CanvasTerminalView @JvmOverloads constructor(
      */
     private fun copySelectedText() {
         val selection = selectionManager.selection?.normalize() ?: return
-        val buffer = emulator?.getScreenContent() ?: return
+        val emu = emulator ?: return
+        val buffer = emu.getScreenContentWithHistory()
         
         val text = buildString {
             for (row in selection.startRow..selection.endRow) {
@@ -843,8 +1053,10 @@ class CanvasTerminalView @JvmOverloads constructor(
         cachedRows = rows
         cachedCols = cols
         
-        // 更新模拟器尺寸
+        // 更新模拟器尺寸（resize 会清空历史 transcript）
         emulator?.resize(cols, rows)
+        // 🔴 尺寸变化后历史被清空，滚动偏移必须归零，否则会滚到空区域
+        scrollOffsetY = 0f
         
         // 同步 PTY 窗口尺寸
         pty?.setWindowSize(rows, cols)

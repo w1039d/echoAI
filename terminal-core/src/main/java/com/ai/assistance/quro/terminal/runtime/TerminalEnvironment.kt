@@ -113,7 +113,7 @@ class TerminalEnvironment(context: Context) {
         }
         File(filesDir, "tmp").mkdirs()
         // 终端用户空间目录（app 拥有）：登录时 bind 进 guest 的 /root/shared（2026-10-26 起，
-        // /root 归还 rootfs 内自带家；这里是 LANXIU 时代共享遗产的容身之处）。
+        // /root 归还 rootfs 内自带家；这里是宿主侧共享目录的容身之处）。
         File(filesDir, "proot_home").mkdirs()
         // 🔴 CA 证书 bundle：初始化阶段就生成（幂等）。v1.1.7 回归后 common.sh 无 patch_rootfs，
         // 但内置 rootfs 自带 ca-certificates.crt（tarball 实证 219KB），HTTPS 开箱即用；
@@ -177,11 +177,19 @@ class TerminalEnvironment(context: Context) {
             }.onFailure { Log.e(TAG, "busybox 实体拷贝也失败", it) }
         }
 
+        // 🔴 2026-10-30 两子系统抢 `usr/bin/bash` 的事故已用**分名**根治（见 map 里 quro-bash 的注释）：
+        // 本函数不再碰 `usr/bin/bash`（那是 DSH 引擎的 PIE bash），终端只建 `usr/bin/quro-bash`。
+
         val libraries = mapOf(
             "libproot.so" to "proot",
             "libloader.so" to "loader",
             "liblibtalloc.so.2.so" to "libtalloc.so.2",
-            "libbash.so" to "bash",
+            // 🔴 2026-10-30 两子系统抢同一文件事故（用户诉状「环境已经好终端会话不能用」）：
+            // `usr/bin/bash` 现在是 **DSH 引擎**的（快照发的 Termux PIE bash，引擎 TERMUX_EXEC
+            // force 下 linker64 只收 ET_DYN），终端会话再 exec 它必死 —— 现场就是纯黑屏 + 一个光标。
+            // 因此终端自己的 bash 单独占一个名字 `quro-bash`（→ jniLibs/libbash.so，ET_EXEC，
+            // 终端 env 不设 TERMUX_EXEC force，execve 直跑无碍），两个子系统各用各的。
+            "libbash.so" to "quro-bash",
             "libsudo.so" to "sudo"
         )
 
@@ -211,6 +219,22 @@ class TerminalEnvironment(context: Context) {
                 }.onFailure { Log.e(TAG, "$linkName 实体拷贝也失败", it) }
             }
         }
+
+        // 历史兼容：老设备上 `usr/bin/bash` 曾是终端 bash 的链接。现在这个路径归 DSH 引擎所有，
+        // **只在它完全不存在时**补一个终端链接（纯终端用户不至于没 bash 用）；已存在则一律不动——
+        // 否则又变成抢文件（引擎的 PIE bash 被覆盖 → e_type:2；终端的链接被覆盖 → 黑屏）。
+        val legacyBash = File(binDir, "bash")
+        if (!legacyBash.exists()) {
+            runCatching {
+                val libFile = File(nativeLibDir, "libbash.so")
+                if (libFile.exists()) {
+                    libFile.setExecutable(true, false)
+                    runCatching { Files.createSymbolicLink(legacyBash.toPath(), libFile.toPath()) }
+                        .getOrElse { libFile.copyTo(legacyBash, overwrite = true) }
+                    legacyBash.setExecutable(true, false)
+                }
+            }.onFailure { Log.w(TAG, "补 usr/bin/bash 兼容链接失败（非致命，终端用 quro-bash）", it) }
+        }
     }
 
     private fun createBusyboxSymlinks() {
@@ -220,7 +244,25 @@ class TerminalEnvironment(context: Context) {
             "sed", "stat", "sh", "tr", "tar", "uname", "xargs", "xz", "xxd"
         )
         val busybox = File(binDir, "busybox")
+        // 🔴 2026-10-30 与 linkNativeLibs 的 bash 跳过同源：DSH 快照在位时
+        // （bin/bash 是实体文件 = 快照 PIE bash），不再往 usr/bin 铺 busybox applet 链。
+        // DSH 引擎 PATH 是 usr/bin 在前，这些链会把 /system/bin 的 toybox（PIE）
+        // 阴影成 libbusybox.so（ET_EXEC）；引擎 env 的 TERMUX_EXEC force 下
+        // linker64 拒收 ET_EXEC ⇒ glob/grep/ls/sed 与 bash 同族全废。
+        // 终端自身 PATH 是 /system/bin 在前，toybox 覆盖全部基础命令，不受影响；
+        // `busybox` 名字本身的链保留（common.sh 的 `busybox tar` 依赖它）。
+        // 同时清掉旧版已铺下的 applet 链（只删符号链接；实体文件一律不碰）。
+        val snapshotBashInPlace = File(binDir, "bash").isFile &&
+            !Files.isSymbolicLink(File(binDir, "bash").toPath())
         for (linkName in links) {
+            val linkFile = File(binDir, linkName)
+            if (snapshotBashInPlace) {
+                if (Files.isSymbolicLink(linkFile.toPath())) {
+                    runCatching { Files.deleteIfExists(linkFile.toPath()) }
+                        .onFailure { Log.w(TAG, "清理 busybox applet 链失败: $linkName", it) }
+                }
+                continue
+            }
             try {
                 createSymbolicLink(busybox, linkName, binDir, true)
             } catch (e: Exception) {
@@ -683,7 +725,7 @@ class TerminalEnvironment(context: Context) {
      * 它与终端会话走同一条 install_ubuntu 链路（2026-10-27 回归 v1.1.7 函数名），目标固定为 Ubuntu。
      */
     fun prepareGuestRootfs(distro: Distro = Distro.UBUNTU): Boolean {
-        val bash = File(binDir, "bash")
+        val bash = terminalBash()
         if (!bash.exists()) {
             Log.e(TAG, "prepareGuestRootfs: 缺少宿主 bash（原生库未链接）")
             return false
@@ -952,7 +994,7 @@ class TerminalEnvironment(context: Context) {
         ensureHostBackendReady()
         return if (isRootfsReady()) {
             arrayOf(
-                File(binDir, "bash").absolutePath, "-c",
+                terminalBash().absolutePath, "-c",
                 "source \$HOME/common.sh && install_ubuntu && configure_sources && login_ubuntu"
             )
         } else {
@@ -985,9 +1027,11 @@ class TerminalEnvironment(context: Context) {
             val libs = (nld.listFiles() ?: emptyArray()).sortedBy { it.name }
             line("[2] jniLibs(${libs.size}): " + libs.joinToString(" ") { "${it.name}=${it.length()}" })
         }
-        val bashFile = File(binDir, "bash")
+        // 自检要测**终端实际会用的那个 bash**（2026-10-30：usr/bin/bash 已归 DSH 引擎所有，
+        // 终端用 quro-bash；继续测 usr/bin/bash 只会测到引擎的 PIE bash，判据全是假信息）。
+        val bashFile = terminalBash()
         val linkTarget = runCatching { Files.readSymbolicLink(bashFile.toPath()) }.getOrNull()
-        line("[3] bash exists=${bashFile.exists()} 符号链接目标=$linkTarget canExec=${bashFile.canExecute()}")
+        line("[3] bash=${bashFile.absolutePath} exists=${bashFile.exists()} 符号链接目标=$linkTarget canExec=${bashFile.canExecute()}")
         val busyboxFile = File(binDir, "busybox")
         line("[3] busybox exists=${busyboxFile.exists()} canExec=${busyboxFile.canExecute()}")
         val execTest = runCatching {
@@ -1028,29 +1072,191 @@ class TerminalEnvironment(context: Context) {
         return sb.toString()
     }
 
-    fun startTerminalSession(sessionId: String): Pair<TerminalSession, Pty> {
-        val bash = File(binDir, "bash").absolutePath
-        // 🔴 启动前硬校验（2026-10-26）：bash 链接缺失时进程会瞬间死亡且界面无任何提示，
-        // 这里显式报错并把链接补上，让「终端没反应」有据可查。
-        if (!File(bash).exists()) {
-            Log.e(TAG, "startTerminalSession: binDir/bash 不存在（原生库未链接？），尝试补链")
-            runCatching { linkNativeLibs() }
-        }
-        val startScript = "source \$HOME/common.sh && start_shell"
+    /**
+     * 终端会话用的 bash（**终端自有**，与 DSH 引擎的 `usr/bin/bash` 分开）。
+     *
+     * 事故背景（2026-10-30「环境已经好终端会话不能用」）：`usr/bin/bash` 历史上被两方抢用——
+     * 终端会话把它指向 `jniLibs/libbash.so`，DSH 快照则在这里铺一份 Termux PIE bash（引擎
+     * TERMUX_EXEC force 下 linker64 只收 ET_DYN，必须用 PIE 那份）。谁后写谁生效，于是
+     * 一边修好另一边就坏：引擎侧表现为 `e_type: 2`，终端侧表现为**纯黑屏一个光标**。
+     *
+     * 现约定：引擎独占 `usr/bin/bash`；终端独占 `usr/bin/quro-bash`（→ libbash.so）。
+     * 缺失时即时补链；连 libbash.so 都拿不到才退回 `/system/bin/sh`（宁可功能降级也不黑屏）。
+     */
+    private fun terminalBash(): File {
+        val own = File(binDir, "quro-bash")
+        if (!own.exists()) runCatching { linkNativeLibs() }
+        if (own.exists()) return own
+        val legacy = File(binDir, "bash")
+        if (legacy.exists() && Files.isSymbolicLink(legacy.toPath())) return legacy
+        Log.e(TAG, "terminalBash: quro-bash 与 libbash.so 均不可用，回落 /system/bin/sh")
+        return File("/system/bin/sh")
+    }
 
-        val command = arrayOf(bash, "-c", startScript)
-
-        val env = baseEnv()
-
-        Log.d(TAG, "Starting terminal session with command: ${command.joinToString(" ")}")
-        Log.d(TAG, "Environment: $env")
-
-        val pty = Pty.start(command, env, filesDir)
-        val session = TerminalSession(
-            process = pty.process,
-            stdout = pty.stdout,
-            stdin = pty.stdin
+    /**
+     * 终端 shell 起不来时的可见降级：把真因打到屏幕上，再给一个能用的系统 shell。
+     * 单引号全部剔除——命令走 `sh -c`，引号会把整条命令拆坏。
+     */
+    private fun fallbackShellCommand(bash: String, reason: String): Array<String> {
+        val why = reason.replace("'", "").replace("\n", " ").take(160)
+        return arrayOf(
+            "/system/bin/sh", "-c",
+            "echo \"[ZorvAI] 终端 bash 启动失败：$why\"; " +
+                "echo \"[ZorvAI] bash=$bash\"; " +
+                "echo \"[ZorvAI] 已回落系统 shell（功能受限）。可重开终端或重装环境后重试。\"; " +
+                "exec /system/bin/sh"
         )
+    }
+
+    /**
+     * 🔴🔴🔴 终端会话启动：**Pty 直接挂 proot**（2026-10-31 重构）。
+     *
+     * 历史链路（v1.1.7 回归）：`Pty.start([bash, -c, "source common.sh && start_shell"])`，
+     * 由宿主 bash 在 PTY 子进程里再 `exec proot`。真机实证该链路下 proot 注入 loader 时
+     * PEEKDATA 失败（native createSubprocess 的 ptrace 上下文与 App 主进程不同），
+     * 表现就是「环境已就绪、终端却纯黑屏/立即退出」——用户诉状「环境是正常的，不正常的是终端根本用不了」。
+     *
+     * 现改为与 [execGuest]/QuroLinuxEnv.shellLaunch 完全一致的范式：**proot 作为 PTY 的直接子进程**，
+     * 由 libpty 的 execvpe 直接执行（不再经过宿主 bash 中转）。PTY 挂在 proot 上，登录 shell 由
+     * guest 内 `/bin/bash -il` 提供，提示符/回显/信号全部由 guest shell 完成。
+     *
+     * rootfs 解压仍走 `prepareGuestRootfs()`（宿主侧跑 common.sh 的 install_ubuntu，纯文件操作，
+     * 不开 proot，不存在 PEEKDATA 问题），幂等，已就绪时秒回。
+     */
+    /**
+     * 构造 proot 直接启动命令（参照 QuroLinuxEnv.shellLaunch 的成功参数）。
+     * 供 [startTerminalSession] 与 vtlib Termux（TerminalSession）共用。
+     */
+    fun buildProotLaunch(): ProotLaunchSpec {
+        // 1) 宿主侧确保 rootfs 解压 + 就绪（幂等；首次启动会解压内置 tarball，3-8 分钟）
+        val rootfs = rootfsDir()
+        val prootBin = File(nativeLibDir, "libproot.so").absolutePath
+        val tmpDir = File(filesDir, "tmp").absolutePath
+        val sharedHome = File(filesDir, "proot_home").apply { mkdirs() }.absolutePath
+        val loader = File(nativeLibDir, "libproot-loader.so").absolutePath
+
+        // guest 侧挂载点必须真实存在，否则 proot --bind 静默跳过（→ -w /root 落空 → getcwd 失败）
+        runCatching {
+            File(rootfs, "root").let { it.mkdirs(); it.setReadable(true, false); it.setExecutable(true, false) }
+            File(rootfs, "tmp").mkdirs()
+            File(rootfs, "mnt").mkdirs()
+            File(rootfs, "mnt/shared").mkdirs()
+            File(rootfs, "root/shared").mkdirs()
+            File(rootfs, "dev").mkdirs()
+            File(rootfs, "dev/pts").mkdirs()
+            File(rootfs, "proc").mkdirs()
+            File(rootfs, "sys").mkdirs()
+            File(rootfs, "storage/emulated").mkdirs() // 存储权限未授予时也要有挂载点
+        }
+
+        val command = mutableListOf(
+            prootBin,
+            "--rootfs=${rootfs.absolutePath}",
+            "--link2symlink",
+            "--bind=/dev",
+            "--bind=/dev/pts",
+            "--bind=/dev/urandom:/dev/random",
+            "--bind=/proc",
+            "--bind=/proc/net:/proc/net",
+            "--bind=/sys",
+            "--bind=$tmpDir:/tmp",
+            "--bind=$tmpDir:/dev/shm",
+            "--bind=$sharedHome:/mnt/shared",
+            "--bind=$sharedHome:/root/shared",
+            "--bind=${filesDir.absolutePath}:/quro",
+        )
+        if (sharedStorageAccessible()) {
+            val ext = android.os.Environment.getExternalStorageDirectory()
+            if (ext != null) {
+                command.add("--bind=${ext.absolutePath}:/sdcard")
+                command.add("--bind=${ext.absolutePath}:/storage/emulated/0")
+            }
+        }
+        command.add("-0")
+        command.add("-w"); command.add("/root")
+        // 直接进 guest 登录 shell，并输出状态机需要的 LOGIN_SUCCESSFUL / TERMINAL_READY 标记
+        // （proot 是 PTY 直接子进程，PEEKDATA 上下文正确；guest 内命令与原 login_ubuntu 一致）
+        command.add("/bin/bash")
+        command.add("-lc")
+        command.add("echo LOGIN_SUCCESSFUL; echo TERMINAL_READY; exec /bin/bash -il")
+
+        val env = mutableMapOf(
+            "HOME" to "/root",
+            "TERM" to "xterm-256color",
+            "LANG" to "C.UTF-8",
+            "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/var/cargo/bin:/usr/local/go/bin:/root/.cargo/bin:/root/.local/bin",
+            "LD_LIBRARY_PATH" to "$nativeLibDir:${binDir.absolutePath}:/usr/lib:/usr/lib/aarch64-linux-gnu:/usr/lib/fcitx5-libs:/lib:/lib/aarch64-linux-gnu:/usr/local/lib",
+            "TMPDIR" to "/tmp",
+            "PROOT_TMP_DIR" to tmpDir,
+            "PROOT_LOADER" to loader,
+            "SSL_CERT_FILE" to "/etc/ssl/certs/ca-certificates.crt",
+            "CURL_CA_BUNDLE" to "/etc/ssl/certs/ca-certificates.crt",
+        )
+
+        return ProotLaunchSpec(
+            prootBin = prootBin,
+            command = command,
+            env = env,
+            cwd = "/root",
+            hostCwd = filesDir
+        )
+    }
+
+    fun startTerminalSession(sessionId: String): Pair<TerminalSession, Pty> {
+        // 1) 宿主侧确保 rootfs 解压 + 就绪（幂等；首次启动会解压内置 tarball，3-8 分钟）
+        if (!prepareGuestRootfs()) {
+            val reason = lastInitError ?: "rootfs 解压/就绪失败（见日志）"
+            Log.e(TAG, "startTerminalSession: prepareGuestRootfs 失败: $reason")
+            val fallback = fallbackShellCommand(
+                terminalBash().absolutePath,
+                "rootfs 就绪失败：$reason（可到「包管理」页查看环境状态）",
+            )
+            val pty = Pty.start(fallback, baseEnv(), filesDir)
+            val session = TerminalSession(pty.process, pty.stdout, pty.stdin)
+            activeSessions[sessionId] = session
+            return Pair(session, pty)
+        }
+
+        // 2) 复用 buildProotLaunch()：构造 proot 直接启动命令（参照 QuroLinuxEnv.shellLaunch 的成功参数）
+        val spec = buildProotLaunch()
+        val command = spec.command
+        val env = spec.env
+        val prootBin = spec.prootBin
+
+        Log.d(TAG, "startTerminalSession: 直接拉起 proot（Pty 直挂）")
+        Log.d(TAG, "startTerminalSession: ${command.joinToString(" ")}")
+
+        // 3) 绝不黑屏：Pty.start 抛错 → 系统 shell + 真因打屏；fork 成功但 600ms 内子进程已死
+        //    （exec 失败/架构不符/权限受限）→ 同样回落并报退出码。
+        val pty = try {
+            Pty.start(command.toTypedArray(), env, filesDir)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startTerminalSession: Pty.start 失败，回落 /system/bin/sh", t)
+            Pty.start(
+                fallbackShellCommand(prootBin, (t.message ?: t.javaClass.simpleName)),
+                env, filesDir,
+            )
+        }
+        try {
+            Thread.sleep(600)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        if (!pty.process.isAlive) {
+            val code = runCatching { pty.process.exitValue() }.getOrDefault(-1)
+            Log.e(TAG, "终端 shell 立即退出 exit=$code，回落 /system/bin/sh")
+            runCatching { pty.stdout.close() }
+            runCatching { pty.stdin.close() }
+            runCatching { pty.process.destroy() }
+            val retry = Pty.start(
+                fallbackShellCommand(prootBin, "proot 立即退出，exit=$code"),
+                env, filesDir,
+            )
+            val session = TerminalSession(retry.process, retry.stdout, retry.stdin)
+            activeSessions[sessionId] = session
+            return Pair(session, retry)
+        }
+        val session = TerminalSession(pty.process, pty.stdout, pty.stdin)
         activeSessions[sessionId] = session
         return Pair(session, pty)
     }

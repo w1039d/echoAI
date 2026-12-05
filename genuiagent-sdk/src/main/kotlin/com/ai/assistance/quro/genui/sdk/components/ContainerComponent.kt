@@ -1,5 +1,10 @@
 package com.ai.assistance.quro.genui.sdk.components
 
+// ⚠️⚠️⚠️ 未注册的死代码（2026-11-06 审计确认）：本文件的渲染器没有注册进 BuiltinComponents 注册表，
+// 线上实际执行的是另一套实现（card→GenCardRenderer / column,row→ColumnRowRenderer / image→RenderImage /
+// button→MaterialButtonRenderer / text→BodyTextRenderer，见 BuiltinComponents.kt 注册表）。
+// 🔴 修复渲染问题请打到注册表指向的渲染器，改这里无效！
+
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -8,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -64,9 +70,18 @@ fun ContainerRenderer(
 
     when (component.type) {
         ComponentTypes.COLUMN -> {
+            // 🔴 根因2（2026-11-06）：固定高度 column 的 arrangement(end/space_between)
+            //    会把内容推到底、中间大片空白（截图症状1的精确形态）；内容超出则被裁。
+            //    固定高度时钳回均匀排布并允许纵向滚动 —— 内容永远完整可见。
+            val fixedH = (component.style.height as? com.ai.assistance.quro.genui.sdk.dsl.Dimension.Fixed)?.dp
+            val colModifier = if (fixedH != null && fixedH > 0f) modifier
+                .heightIn(max = fixedH.dp)
+                .verticalScroll(rememberScrollState()) else modifier.fillMaxSize()
+            val arrangement = if (fixedH != null && fixedH > 0f) androidx.compose.foundation.layout.Arrangement.spacedBy(spacing.dp)
+                else verticalArrangement(component.style.arrangement, spacing)
             Column(
-                modifier = modifier.fillMaxSize(),
-                verticalArrangement = verticalArrangement(component.style.arrangement, spacing),
+                modifier = colModifier,
+                verticalArrangement = arrangement,
                 horizontalAlignment = horizontalAlign(component.style.crossAlignment)
             ) {
                 RenderChildren(

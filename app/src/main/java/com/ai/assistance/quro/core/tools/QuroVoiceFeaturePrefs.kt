@@ -1,6 +1,7 @@
 package com.ai.assistance.quro.core.tools
 
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +33,8 @@ object QuroVoiceFeaturePrefs {
     private const val K_EMOTION_TAGS_ENABLED = "emotion_tags_enabled"
     private const val K_EMOTION_PROVIDER_ID = "emotion_provider_id"
     private const val K_VOICE_COLOR_ROUTING = "voice_color_routing"
+    private const val K_VOICE_BALL_PET = "voice_ball_pet"
+    private const val K_DESKTOP_PET = "desktop_pet"
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -104,4 +107,29 @@ object QuroVoiceFeaturePrefs {
     fun getVoiceColorRoutingEnabled(ctx: Context) = prefs(ctx).getBoolean(K_VOICE_COLOR_ROUTING, true)
     fun setVoiceColorRoutingEnabled(ctx: Context, v: Boolean) =
         prefs(ctx).edit().putBoolean(K_VOICE_COLOR_ROUTING, v).apply()
+
+    /**
+     * 语音球「桌面宠物」模式：开启后悬浮球与桌宠共用同一形象与状态，
+     * 桌宠已显示时只把语音状态同步过去，不再画第二只宠物。
+     */
+    fun getVoiceBallPet(ctx: Context) = prefs(ctx).getBoolean(K_VOICE_BALL_PET, false)
+
+    /** 切换后广播给运行中的语音球，避免必须重挂球才生效。 */
+    fun setVoiceBallPet(ctx: Context, v: Boolean) {
+        prefs(ctx).edit().putBoolean(K_VOICE_BALL_PET, v).apply()
+        runCatching {
+            ctx.sendBroadcast(
+                Intent("com.ai.assistance.quro.action.VOICE_BALL_PET_REFRESH")
+                    .setPackage(ctx.packageName),
+            )
+        }
+    }
+
+    /**
+     * 桌面宠物总开关：独立于语音球的常驻宠物悬浮窗（[com.ai.assistance.quro.service.QuroDesktopPetService]），
+     * 形象同样来自 PetPrefs，状态实时跟随对话生成（QuroPetStateBus）。
+     */
+    fun getDesktopPet(ctx: Context) = prefs(ctx).getBoolean(K_DESKTOP_PET, false)
+    fun setDesktopPet(ctx: Context, v: Boolean) =
+        prefs(ctx).edit().putBoolean(K_DESKTOP_PET, v).apply()
 }

@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JSON_OUT = os.path.join(ROOT, "app/src/main/assets/legal/third_party_licenses.json")
 NOTICE_OUT = os.path.join(ROOT, "NOTICE")
 
-GENERATED_AT = "2026-10-26"
+GENERATED_AT = "2026-11-06"
 
 # copyleft: 0=宽松  1=弱 copyleft（LGPL/MPL/EPL）  2=强 copyleft（GPL/AGPL）
 E = lambda cat, name, lic, zh, en="", copyleft=0: dict(
@@ -50,6 +50,7 @@ CATEGORIES = [
     dict(id="engine_npm", zh="内置 agent 引擎（DeepSeek Harness）", en="Bundled agent engine (DeepSeek Harness)"),
     dict(id="frontend",   zh="随包前端库",              en="Bundled front-end libraries"),
     dict(id="docs",       zh="文档处理与字体",           en="Document processing & fonts"),
+    dict(id="artwork",    zh="桌面宠物形象与素材",        en="Desktop pet artwork"),
     dict(id="system",     zh="系统镜像",                en="System image"),
 ]
 
@@ -65,6 +66,8 @@ ENTRIES = [
     E("android", "Jetpack Compose（UI / Foundation / Material3 / Animation / Runtime）", "Apache-2.0",
       "声明式 UI 框架（BOM 2026.01.01 统一版本）。"),
     E("android", "Material Components for Android", "Apache-2.0", "Material Design 组件与主题。"),
+    E("android", "ML Kit text-recognition（拉丁+中文）", "Google APIs ToS（非开源）",
+      "Google ML Kit 文字识别（com.google.mlkit）。专有服务条款：模型随 AAR 分发，不适用开源许可证义务，此处仅作来源披露。"),
     E("android", "Coil（io.coil-kt:coil-compose）", "Apache-2.0", "Compose 图片加载。"),
     E("android", "AndroidSVG（com.caverock:androidsvg）", "Apache-2.0", "SVG 渲染（GenUI 画布兜底）。"),
     E("android", "Facebook Yoga（com.facebook.yoga:yoga）", "MIT",
@@ -100,6 +103,17 @@ ENTRIES = [
       "纯 Java Git 实现。弱 copyleft：修改 JGit 源文件需公开该文件。", copyleft=1),
     E("javalibs", "SQLCipher for Android（net.zetetic）", "BSD-style (Zetetic)",
       "加密 SQLite（集群数据库）。"),
+    E("javalibs", "jlatexmath-android（ru.noties）", "GPL-2.0-only",
+      "LaTeX 公式渲染（LatexMathText/富文本公式）。强 copyleft：本应用整体 Apache-2.0，该组件按 GPL-2.0 单独授权随包分发，"
+      "对应源码经仓库与上游提供（见 NOTICE SOURCE AVAILABILITY）；计划迁移 KaTeX 渲染后移除。", copyleft=2),
+    E("javalibs", "Google Guava（+ listenablefuture）", "Apache-2.0", "Google 核心库（集合/并发工具）。"),
+    E("javalibs", "Lottie-compose（airbnb）", "Apache-2.0", "Lottie 动画播放。"),
+    E("javalibs", "libtaskbar（farmerbb）", "Apache-2.0", "任务栏组件（桌面模式）。"),
+    E("javalibs", "termux-am-library（Termux）", "Apache-2.0", "Termux AM 调用库（v2.0.0，Maven 元数据实测 Apache-2.0，非 GPL）。"),
+    E("javalibs", "commons-io", "Apache-2.0", "Apache IO 工具（termux-host）。"),
+    E("javalibs", "hiddenapibypass（tikdev）", "Apache-2.0", "Android 隐藏 API 反射限制绕过（termux-host）。"),
+    E("javalibs", "desugar_jdk_libs（AOSP）", "Apache-2.0", "Java 8+ API 脱糖（构建期，运行时随包）。"),
+    E("javalibs", "Markwon 附加插件（linkify / recycler）", "Apache-2.0", "Markwon 自动链接与回收站插件（core/tables/strikethrough 已列）。"),
     E("javalibs", "JUnit 4", "EPL-2.0", "单元测试（不随发布包分发）。", copyleft=1),
 
     # ── 离线模型引擎 ────────────────────────────────────────────────────
@@ -235,10 +249,14 @@ ENTRIES = [
       "轻量 Linux 用户空间，各包按其上游许可分发。"),
 
     # ── 功能模块（逐特征排查；回应「全项目而非单页」审计要求）────────────
-    E("feature", "LSPosed / Xposed 模块（app 自身即 opt-in 模块）", "Apache-2.0",
-      "本应用经 assets/xposed_init 注册为可选 LSPosed 模块（QuroXposedModule，自有代码 Apache-2.0）；"
-      "Xposed API 仅以 compileOnly 引用 xposed-stub（最小 API 桩，并非 Xposed 框架的 GPL 源码），"
-      "Xposed/LSPosed 框架类由运行时的 LSPosed 注入，**不随 APK 分发**，故本模块无 GPL 再分发义务。"),
+    E("feature", "LSPosed 系统增强模块（app 自身即模块）", "Apache-2.0",
+      "本应用经 META-INF/xposed/{module.prop,java_init.list,scope.list} 声明为 LSPosed 现代模块"
+      "（API 102，入口 QuroModuleMain 为自有代码 Apache-2.0）；旧版 assets/xposed_init（API 82）已退役。"
+      "框架类由运行时 LSPosed 注入，不随 APK 分发，故本模块无 GPL 再分发义务。"),
+    E("javalibs", "libxposed api 102.0.0（io.github.libxposed:api）", "Apache-2.0",
+      "现代 Xposed 模块 API；compileOnly，运行时由框架提供，不随 APK 分发。"),
+    E("javalibs", "libxposed service 102.0.0（io.github.libxposed:service）", "Apache-2.0",
+      "框架服务客户端：XposedServiceHelper / XposedService / RemotePreferences，随 APK 分发（含 XposedProvider）。"),
     E("feature", "USB / 无线调试（Shizuku + 自研 ADB-over-TCP）", "MIT",
       "基于 Shizuku（MIT）的 ADB 级通道 + 自研无线调试配对流程；未 fork 任何 GPL 项目（如 LADB）。无 copyleft。"),
     E("feature", "DeepSeek Harness（dshmobile 模块）", "GPL-3.0（Termux 快照）+ 引擎内 MPL/LGPL",
@@ -248,6 +266,20 @@ ENTRIES = [
     E("feature", "墨语言 / Molang（terminal-core，自研语言）", "Apache-2.0（语言）+ 运行时含 GPL",
       "墨语言为自研语言（MolangIso 等自有代码）；但其运行时捆绑 proot(GPL-2.0+)/BusyBox(GPL-2.0)/"
       "GNU Bash(GPL-3.0)/QEMU(GPL-2.0)/Ubuntu rootfs(GPL-3.0)。语言本身无 GPL，运行时见『内置运行时』分类。"),
+    E("feature", "Termux 宿主层移植（termux-host 模块）", "GPL-3.0-or-later",
+      "Termux 应用宿主层（TermuxActivity/Service/termux-shared）的功能移植，配合 :vtlib 终端仿真。"
+      "强 copyleft：对应源码随仓库提供（见 NOTICE SOURCE AVAILABILITY）。", copyleft=2),
+    E("feature", "终端仿真库（vtlib 模块）", "Apache-2.0",
+      "源自 jackpal/Termux 与 termux-app 的 terminal-emulator/terminal-view（这两个子模块上游为 Apache-2.0）。"),
+    E("feature", "集群多角色引擎（cluster-* 6 模块）", "内部交付（上游许可待留证）",
+      "去品牌化的 AI 集群 SDK：自研改造为主，上游第三方来源如有将补记许可。"),
+    E("feature", "Mika 助手内核（mika-core / mika-phone）", "Apache-2.0",
+      "源自 wangzan101/Mika（Apache-2.0，已核实），去品牌化移植。"),
+    E("feature", "连接器核心遗留包（libs/aci-core-legacy.aar）", "Apache-2.0（自研遗留）",
+      "本地 AAR：早期自研连接器核心，仅作过渡兼容，计划移除。"),
+    E("feature", "DeepSeek Harness 引擎（dsh-runtime.pack，556 个 npm 依赖）", "GPL-3.0（Termux 快照）+ npm 依赖多为 MIT/Apache-2.0/ISC/BSD",
+      "内置 agent 引擎总条目：引擎内核为 Termux 快照（GPL-3.0，见 dshmobile 条目），" +
+      "随包 npm 依赖（556 包）许可实测分布见『内置 agent 引擎』分类逐条；全部以独立可执行/动态库形式分发，不与本应用静态链接。", copyleft=2),
     E("feature", "GenUI Agent（genuiagent-sdk）", "Apache-2.0",
       "去品牌化移植自 Quor-a/GenUI-Agent（sdk 模块）；纯 Kotlin/Compose，无打包第三方库，无 GPL。"),
     E("feature", "APK 插件框架（plugin-* 系列）", "Apache-2.0（框架）+ QuickJS MIT",
@@ -262,6 +294,28 @@ ENTRIES = [
       "自研 WXML/WXSS JS 引擎（miniapp-sdk，零外部依赖）+ WebView 运行时；所用 JS 库来自 assets/runtimes（MIT/Apache）。无 GPL。"),
     E("feature", "可视化编程（GenUI DSL + 动态 UI 解释器）", "Apache-2.0",
       "自研：GenUI JSON DSL → Compose 原生渲染、动态 UI 解释器（QuroUiNode 等）；未使用 Blockly/Node-RED。无 GPL。"),
+
+    # ── 桌面宠物形象（随 APK 内置的第三方美术素材，非代码组件） ──────────
+    E("artwork", "大肥鱼桌面宠物形象（dsh-pet）", "CC BY-NC-SA 4.0",
+      "形象来源：PC2005-cloud、上善无形（B 站）、ZipZipPipe（B 站）。"
+      "许可：形象 CC BY-NC-SA 4.0（署名 · 非商业 · 相同方式共享），"
+      "https://creativecommons.org/licenses/by-nc-sa/4.0/ ；项目代码 MIT；"
+      "素材允许开源使用、禁止商用。原仓库：https://github.com/PC2005-cloud/dsh-pet 。"
+      "宠物形象为社区二创的 DeepSeek「大肥鱼」（鲸鱼娘），非 DeepSeek 官方形象，"
+      "不可以任何形式商业化。基于本项目的衍生 / 改版 / 换皮作品，在 GitHub 仓库、"
+      "产品官网等公开渠道须附上原作者地址 https://github.com/PC2005-cloud/dsh-pet 。"
+      "改动：从透明 GIF / VP9-alpha WebM 逐段抽帧、统一缩放与脚底对齐，"
+      "合成为 Android 端 spritesheet 宠物包（114 段动作），新增标准动画槽位、"
+      "模式配置、环境动作池与中文互动菜单；角色形象本身未改动。",
+      "Desktop pet artwork from https://github.com/PC2005-cloud/dsh-pet "
+      "(authors: PC2005-cloud, 上善无形, ZipZipPipe). Artwork is CC BY-NC-SA 4.0 "
+      "(attribution, non-commercial, share-alike); project code is MIT. "
+      "This is a community derivative of the DeepSeek whale-girl mascot, NOT an official "
+      "DeepSeek asset, and must not be used commercially. Derivative works published in "
+      "public channels must link back to the original repository. "
+      "Modifications: transparent GIF/VP9-alpha WebM frames were extracted, uniformly "
+      "scaled and foot-aligned into an Android spritesheet pet pack (114 actions); "
+      "the character artwork itself was not altered.", copyleft=1),
 ]
 
 # ────────────────────────────────────────────────────────────────────────
