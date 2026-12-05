@@ -292,7 +292,7 @@ dependencies {
     // dsh-mobile-apk 完整内置（上游 https://github.com/kelai141/dsh-mobile-apk，已去品牌化）：
     // library 模块 com.ai.assistance.quro.dshmobile，自带引擎壳（MainActivity/EngineService/
     // 快照解包 + 全部插件/补丁框架）。入口由 QuroToolCenterScreen 显式拉起，不抢 LAUNCHER。
-    implementation(project(":dshmobile:app"))
+    // implementation(project(":dshmobile:app"))
 
     // ── CodeCanvas 出图 SDK（codecanvas/ 目录，纯端侧渲染，无服务器依赖）──
     // 定位：脚本 → 绘图指令 → 位图/SVG。4 引擎 × 4 后端的中间层设计，
