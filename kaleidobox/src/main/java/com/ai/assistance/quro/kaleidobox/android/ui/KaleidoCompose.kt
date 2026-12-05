@@ -708,10 +708,9 @@ object KaleidoCompose {
  * 宿主原生组件注册表（UiNode.Native 的逃生舱）。
  * 宿主把自有组件注册进来，插件就能在 UI 树里直接引用，而不必等 Kaleido 增加新节点类型。
  */
-object NativeComponentRegistry {
+typealias Renderer = @Composable (props: Map<String, Any?>, state: Map<String, Any?>, onAction: (String, Map<String, Any?>) -> Unit) -> Unit
 
-    typealias Renderer = @Composable (props: Map<String, Any?>, state: Map<String, Any?>,
-                                      onAction: (String, Map<String, Any?>) -> Unit) -> Unit
+object NativeComponentRegistry {
 
     private val registry = mutableMapOf<String, Renderer>()
 
